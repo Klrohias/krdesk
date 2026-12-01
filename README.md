@@ -47,6 +47,7 @@ Tap the floating button in the full-screen viewer to open the side menu. Drag th
 
 - **触控** maps taps and drags to the desktop under your finger. Long-press for a right click.
 - **鼠标** uses the screen as a trackpad. Slide to move the cursor, tap to click, and hold before sliding to drag.
-- Both modes support double tap, two-finger scrolling and two-finger tap for right click. A physical mouse and keyboard also work in the viewer. The on-screen typing panel sends US-layout keys.
+- Both modes support double tap, two-finger scrolling and two-finger tap for right click. A physical mouse and keyboard also work in the viewer. In mouse mode, pinch to zoom the local view up to 4×. Use the side menu to reset the view.
+- **键盘** in the side menu opens a docked input bar. **输入法** shows Android’s system IME and sends committed text to a host that supports `text-input`. **键盘** shows the built-in HID keyboard with modifier, function and navigation keys.
 
 The wire protocol and fixtures live in [docs/protocol](docs/protocol/krdesk-1.md).

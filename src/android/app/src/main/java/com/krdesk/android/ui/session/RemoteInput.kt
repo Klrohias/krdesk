@@ -10,6 +10,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.isPrimaryPressed
@@ -33,6 +34,10 @@ internal fun Modifier.remoteInput(
     mode: InputMode,
     enabled: Boolean,
     focus: FocusRequester,
+    keyboardEnabled: Boolean,
+    viewport: (Size) -> Rect,
+    zoom: (Size, TouchAction.Zoom) -> Unit,
+    followPointer: (Size, Offset) -> Unit,
     pointer: () -> Offset,
     rememberPointer: (Offset) -> Unit,
 ): Modifier = focusRequester(focus)
@@ -40,32 +45,34 @@ internal fun Modifier.remoteInput(
     .onPreviewKeyEvent { event ->
         val native = event.nativeKeyEvent
         val usage = hidUsage(native.keyCode)
-        if (!enabled || dimensions == null || usage == null || native.action !in KeyEvent.ACTION_DOWN..KeyEvent.ACTION_UP) {
+        if (!enabled || !keyboardEnabled || dimensions == null || usage == null || native.action !in KeyEvent.ACTION_DOWN..KeyEvent.ACTION_UP) {
             false
         } else {
             model.key(usage, native.action == KeyEvent.ACTION_DOWN)
             true
         }
     }
-    .focusable(enabled && dimensions != null)
-    .pointerInput(dimensions, mode, enabled) {
+    .focusable(enabled && keyboardEnabled && dimensions != null)
+    .pointerInput(dimensions, mode, enabled, keyboardEnabled) {
         if (!enabled || dimensions == null) return@pointerInput
         val clicks = ClickCounter()
         awaitEachGesture {
             val down = awaitFirstDown()
             if (down.type == PointerType.Mouse || size.width == 0 || size.height == 0) return@awaitEachGesture
-            val desktop = fittedDesktop(
-                Size(size.width.toFloat(), size.height.toFloat()), dimensions.first, dimensions.second,
-            )
-            if (mode == InputMode.TOUCH && !desktop.contains(down.position)) return@awaitEachGesture
+            val canvas = Size(size.width.toFloat(), size.height.toFloat())
+            val desktop = fittedDesktop(canvas, dimensions.first, dimensions.second)
+            if (mode == InputMode.TOUCH && !viewport(canvas).contains(down.position)) return@awaitEachGesture
             down.consume()
-            focus.requestFocus()
+            if (keyboardEnabled) focus.requestFocus()
             var dragging = false
             var scrollRemainder = Offset.Zero
             fun position(screen: Offset): Offset = if (mode == InputMode.TOUCH) {
-                desktop.normalized(screen).also(rememberPointer)
+                viewport(canvas).normalized(screen).also(rememberPointer)
             } else pointer()
-            fun slide(delta: Offset): Offset = desktop.slidePointer(pointer(), delta).also(rememberPointer)
+            fun slide(delta: Offset): Offset = viewport(canvas).slidePointer(pointer(), delta).also { normalized ->
+                rememberPointer(normalized)
+                followPointer(canvas, normalized)
+            }
             val gesture = RemoteTouchGesture(
                 mode, down.position, down.uptimeMillis, viewConfiguration.touchSlop, viewConfiguration.longPressTimeoutMillis,
             ) { action ->
@@ -97,6 +104,11 @@ internal fun Modifier.remoteInput(
                         dragging = false
                         model.button(model.point(position(action.position)), down = false)
                     }
+                    is TouchAction.Zoom -> {
+                        clicks.reset()
+                        zoom(canvas, action)
+                    }
+                    TouchAction.ZoomEnd -> followPointer(canvas, pointer())
                     is TouchAction.Scroll -> {
                         clicks.reset()
                         scrollRemainder += action.delta
@@ -104,7 +116,7 @@ internal fun Modifier.remoteInput(
                         val dy = scrollRemainder.y.toInt()
                         if (dx != 0 || dy != 0) {
                             scrollRemainder -= Offset(dx.toFloat(), dy.toFloat())
-                            val anchor = if (mode == InputMode.TOUCH) desktop.normalized(action.anchor) else pointer()
+                            val anchor = if (mode == InputMode.TOUCH) viewport(canvas).normalized(action.anchor) else pointer()
                             model.scroll(model.point(anchor), dx, dy)
                         }
                     }
@@ -120,7 +132,8 @@ internal fun Modifier.remoteInput(
                     val position = if (fingers >= 2) {
                         contacts.fold(Offset.Zero) { sum, contact -> sum + contact.position } / fingers.toFloat()
                     } else contacts.firstOrNull()?.position ?: original?.position ?: down.position
-                    gesture.update(position, fingers, event.changes.maxOf { it.uptimeMillis })
+                    val span = if (fingers == 2) (contacts[0].position - contacts[1].position).getDistance() else 0f
+                    gesture.update(position, fingers, event.changes.maxOf { it.uptimeMillis }, span)
                     event.changes.filter { it.type != PointerType.Mouse }.forEach { it.consume() }
                 } while (fingers != 0)
             } finally {
@@ -128,7 +141,7 @@ internal fun Modifier.remoteInput(
             }
         }
     }
-    .pointerInput(dimensions, enabled) {
+    .pointerInput(dimensions, enabled, keyboardEnabled) {
         if (!enabled || dimensions == null) return@pointerInput
         val pressed = BooleanArray(3)
         val clickCount = IntArray(3) { 1 }
@@ -139,9 +152,7 @@ internal fun Modifier.remoteInput(
                     val event = awaitPointerEvent()
                     val change = event.changes.firstOrNull { it.type == PointerType.Mouse } ?: continue
                     if (size.width == 0 || size.height == 0) continue
-                    val desktop = fittedDesktop(
-                        Size(size.width.toFloat(), size.height.toFloat()), dimensions.first, dimensions.second,
-                    )
+                    val desktop = viewport(Size(size.width.toFloat(), size.height.toFloat()))
                     val inside = desktop.contains(change.position)
                     if (!inside && pressed.none { it }) continue
                     val normalized = desktop.normalized(change.position).also(rememberPointer)
@@ -154,7 +165,7 @@ internal fun Modifier.remoteInput(
                         pressed[button] = down
                         changedButton = true
                         if (down) {
-                            focus.requestFocus()
+                            if (keyboardEnabled) focus.requestFocus()
                             if (button == 0) {
                                 clickCount[button] = clicks.left(change.position, change.uptimeMillis,
                                     viewConfiguration.doubleTapTimeoutMillis, viewConfiguration.touchSlop)

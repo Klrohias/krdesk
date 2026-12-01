@@ -30,6 +30,8 @@ internal sealed interface TouchAction {
     data class DragEnd(val position: Offset) : TouchAction
     data class DragMove(val position: Offset, val delta: Offset) : TouchAction
     data class Scroll(val anchor: Offset, val delta: Offset) : TouchAction
+    data class Zoom(val anchor: Offset, val factor: Float, val pan: Offset) : TouchAction
+    data object ZoomEnd : TouchAction
 }
 
 internal class RemoteTouchGesture(
@@ -46,10 +48,13 @@ internal class RemoteTouchGesture(
     private var scrollStart = start
     private var scrollLast = start
     private var twoFingerTap = false
-    private var scrolling = false
+    private enum class TwoFingerAction { PENDING, SCROLL, ZOOM }
+    private var twoFingerAction = TwoFingerAction.PENDING
+    private var startSpan = 0f
+    private var lastSpan = 0f
     private var liftedFinger = false
 
-    fun update(point: Offset, fingers: Int, time: Long) {
+    fun update(point: Offset, fingers: Int, time: Long, span: Float = 0f) {
         if (fingers == 0) {
             when (phase) {
                 Phase.PENDING -> {
@@ -61,7 +66,9 @@ internal class RemoteTouchGesture(
                     output(TouchAction.DragEnd(point))
                 }
                 Phase.TWO_FINGERS -> {
-                    if (twoFingerTap && !scrolling && time - startedAt < holdMillis) {
+                    if (twoFingerAction == TwoFingerAction.ZOOM) {
+                        output(TouchAction.ZoomEnd)
+                    } else if (twoFingerTap && twoFingerAction == TwoFingerAction.PENDING && time - startedAt < holdMillis) {
                         output(TouchAction.Tap(scrollStart, time, right = true))
                     }
                 }
@@ -73,6 +80,7 @@ internal class RemoteTouchGesture(
         if (phase == Phase.SUPPRESSED) return
         if (fingers > 2) {
             if (phase == Phase.DRAGGING) output(TouchAction.DragEnd(last))
+            if (phase == Phase.TWO_FINGERS && twoFingerAction == TwoFingerAction.ZOOM) output(TouchAction.ZoomEnd)
             phase = Phase.SUPPRESSED
             return
         }
@@ -83,15 +91,37 @@ internal class RemoteTouchGesture(
                 phase = Phase.TWO_FINGERS
                 scrollStart = point
                 scrollLast = point
+                startSpan = span
+                lastSpan = span
             } else if (liftedFinger) {
                 twoFingerTap = false
+                scrollStart = point
                 scrollLast = point
+                startSpan = span
+                lastSpan = span
                 liftedFinger = false
             } else {
-                if ((point - scrollStart).getDistance() >= slop) scrolling = true
-                if (scrolling) {
-                    output(TouchAction.Scroll(scrollStart, point - scrollLast))
-                    scrollLast = point
+                val translation = (point - scrollStart).getDistance()
+                val expansion = kotlin.math.abs(span - startSpan) / 2f
+                if (twoFingerAction == TwoFingerAction.PENDING) {
+                    twoFingerAction = when {
+                        mode == InputMode.TRACKPAD && startSpan > 0f && span > 0f && expansion >= slop && expansion >= translation ->
+                            TwoFingerAction.ZOOM
+                        translation >= slop -> TwoFingerAction.SCROLL
+                        else -> TwoFingerAction.PENDING
+                    }
+                }
+                when (twoFingerAction) {
+                    TwoFingerAction.ZOOM -> if (lastSpan > 0f && span > 0f) {
+                        output(TouchAction.Zoom(scrollLast, span / lastSpan, point - scrollLast))
+                        lastSpan = span
+                        scrollLast = point
+                    }
+                    TwoFingerAction.SCROLL -> {
+                        output(TouchAction.Scroll(scrollStart, point - scrollLast))
+                        scrollLast = point
+                    }
+                    TwoFingerAction.PENDING -> Unit
                 }
             }
             return

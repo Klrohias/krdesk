@@ -17,6 +17,16 @@ The control stream carries Protobuf records. Video shards, Opus packets and poin
 - Windows `ViewerSession.Open` takes a `ConnectSession` delegate. `HostServer` can run without constructing a listener and accepts `ISessionConnection` through `AcceptConnection`.
 - Android `Session` takes a `SessionConnector` and consumes its `SessionConnection`. The current connector uses Kwik and verifies the pinned identity before returning the control channel.
 
+## macOS connection lifecycle
+
+`QUICLink` owns the `NWConnectionGroup` and publishes readiness once TLS, the control stream and the datagram flow are all ready. The dialer creates the group in DATAGRAM mode, then explicitly opens bidirectional stream 0. The viewer's group receives incoming datagrams. A control channel consumes or writes the stream preface and owns the record parser and send budget. Datagrams and recovery streams have independent lifetimes and budgets. If one recovery stream expires, its slot is freed and the session remains open.
+
+The viewer starts `Hello` only after the link is ready. The admission deadline covers `Welcome` and `AuthResult` and reports which reply is pending. The transport separately reports TLS setup, control I/O and idle timeouts. `src/macos/Checks/run.sh transport --load` checks the transport under media load and repeats admission and close against one listener.
+
+## Additional reliable channels
+
+Future reliable features need a negotiated stream type and a bounded stream router at the association layer. Use a dedicated reliable stream per terminal session, transfer or forwarded connection. Give each type its own authorization, flow control, cancellation and concurrency limits. Validate the channel type and authorization before delivering any content to a feature. Reserve the existing control stream for admission, negotiation and small coordination messages. A future stream router can claim a negotiated stream at the current inbound classification point before assigning it to a channel owner.
+
 ## Future device-ID routing
 
 1. The host registers its device ID and public identity over an outbound signaling connection. The viewer resolves the device ID through that service. A device ID is a lookup key. The connection provider still verifies the peer key before the application sends an access code.

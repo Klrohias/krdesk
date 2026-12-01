@@ -55,6 +55,15 @@ final class ProtocolTests: XCTestCase {
         XCTAssertFalse(rejection.hasSettings)
     }
 
+    func testCommittedTextControl() throws {
+        var reader = Wire.ControlReader()
+        let encoded = try Wire.control(.input, Wire.Input(.text, text: "中文🙂"))
+        XCTAssertEqual(hex(encoded), "0a0000000c2a0ae4b8ade69687f09f9982")
+        let record = try XCTUnwrap(reader.receive(encoded).first)
+        XCTAssertEqual(try record.decode(Wire.Input.self).text, "中文🙂")
+        XCTAssertThrowsError(try Wire.control(.input, Wire.Input(.text, text: String(repeating: "中", count: 301))))
+    }
+
     func testRejectsMalformedControlPayloads() throws {
         var parser = Wire.ControlReader()
         let missingResult = try XCTUnwrap(parser.receive(Data([4, 0, 0, 0, 0])).first)

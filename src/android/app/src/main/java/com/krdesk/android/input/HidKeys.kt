@@ -2,17 +2,6 @@ package com.krdesk.android.input
 
 import android.view.KeyEvent
 
-internal fun usKey(character: Char): Pair<Int, Boolean>? {
-    if (character in 'a'..'z') return (character - 'a' + 4) to false
-    if (character in 'A'..'Z') return (character - 'A' + 4) to true
-    if (character == ' ') return 44 to false
-    val usages = listOf(30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 45, 46, 47, 48, 49, 51, 52, 53, 54, 55, 56)
-    val plain = "1234567890-=[]\\;'`,./".indexOf(character)
-    if (plain >= 0) return usages[plain] to false
-    val shifted = "!@#$%^&*()_+{}|:\"~<>?".indexOf(character)
-    return if (shifted >= 0) usages[shifted] to true else null
-}
-
 internal fun hidUsage(key: Int): Int? = when (key) {
     in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> key - KeyEvent.KEYCODE_A + 4
     in KeyEvent.KEYCODE_1..KeyEvent.KEYCODE_9 -> key - KeyEvent.KEYCODE_1 + 30

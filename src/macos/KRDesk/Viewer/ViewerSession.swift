@@ -7,12 +7,13 @@ final class ViewerSession: @unchecked Sendable {
     private var code: String?
     private let settings: Wire.Settings
     private let codecs: [Wire.Codec]
-    private var stage = Stage.welcome
+    private var stage = Stage.transport
     private var codec: Wire.Codec?
     private var fec = false
     private var muted = false
     private var player: AudioPlayback?
     private var audioFailed = false
+    private var admissionTimeout: DispatchWorkItem?
     private var sentPings: [UInt32: UInt64] = [:]
     private var pingSequence: UInt32 = 0
     private var rtt: Double?
@@ -37,7 +38,7 @@ final class ViewerSession: @unchecked Sendable {
     private var render: ((DecodedVideoImage) -> Void)?
     private var problem: ((Error) -> Void)?
 
-    private enum Stage { case welcome, authorization, active, closed }
+    private enum Stage { case transport, welcome, authorization, active, closed }
 
     init(link: any SessionConnection, code: String, settings: Wire.Settings) {
         self.link = link
@@ -50,11 +51,24 @@ final class ViewerSession: @unchecked Sendable {
                configured: @escaping (Wire.VideoConfig) -> Void,
                render: @escaping (DecodedVideoImage) -> Void, settings: @escaping (Wire.Result, Wire.Settings) -> Void,
                statistics: @escaping (String) -> Void, problem: @escaping (Error) -> Void,
-               closed: @escaping (Error?) -> Void) {
+               closed: @escaping @Sendable (Error?) -> Void) {
         self.render = render
         self.problem = problem
+        let end: @Sendable (Error?) -> Void = { [weak self] error in
+            guard let self, self.stage != .closed else { return }
+            self.cleanUp()
+            self.link.stop()
+            closed(error)
+        }
         link.ready = { [weak self] in
-            guard let self else { return }
+            guard let self, self.stage == .transport else { return }
+            self.stage = .welcome
+            let deadline = DispatchWorkItem { [weak self] in
+                guard let self, let phase = self.admissionPhase else { return }
+                end(QUICError.setup(phase, nil))
+            }
+            self.admissionTimeout = deadline
+            self.link.queue.asyncAfter(deadline: .now() + .seconds(8), execute: deadline)
             verified()
             self.link.send(.hello, Wire.Hello(codecs: self.codecs, settings: self.settings, features: ["xor8"]))
         }
@@ -75,6 +89,8 @@ final class ViewerSession: @unchecked Sendable {
                     guard reply.result == .accepted else { throw ClientError.result(reply.result) }
                     guard self.stage == .authorization, let applied = try reply.appliedSettings(), applied.supportedByMac else { throw ClientError.unexpectedMessage }
                     self.stage = .active
+                    self.admissionTimeout?.cancel()
+                    self.admissionTimeout = nil
                     accepted(applied)
                     self.installTimer(statistics: statistics)
                 case (.active, .videoConfig):
@@ -98,13 +114,11 @@ final class ViewerSession: @unchecked Sendable {
                     }
                 case (_, .close):
                     _ = try message.decode(Wire.Empty.self)
-                    self.link.stop()
+                    end(self.admissionPhase.map { QUICError.setup($0, QUICError.disconnected) })
                 default: throw ClientError.unexpectedMessage
                 }
             } catch {
-                self.cleanUp()
-                self.link.stop()
-                closed(error)
+                end(error)
             }
         }
         link.video = { [weak self] fragment, size, arrival in self?.receiveVideoShard(fragment, size: size, arrival: arrival) }
@@ -112,10 +126,18 @@ final class ViewerSession: @unchecked Sendable {
         link.recovery = { [weak self] frame in self?.receiveRecovery(frame) }
         link.closed = { [weak self] error in
             guard let self, self.stage != .closed else { return }
-            self.cleanUp()
-            closed(error)
+            if let phase = self.admissionPhase { end(QUICError.setup(phase, error ?? QUICError.disconnected)) }
+            else { end(error) }
         }
         link.start()
+    }
+
+    private var admissionPhase: String? {
+        switch stage {
+        case .welcome: "远端 Welcome"
+        case .authorization: "验证码认证结果"
+        default: nil
+        }
     }
 
     func changeSettings(_ settings: Wire.Settings) { link.send(.settings, settings) }
@@ -289,6 +311,8 @@ final class ViewerSession: @unchecked Sendable {
 
     private func cleanUp() {
         stage = .closed
+        admissionTimeout?.cancel()
+        admissionTimeout = nil
         timer?.cancel()
         timer = nil
         player = nil

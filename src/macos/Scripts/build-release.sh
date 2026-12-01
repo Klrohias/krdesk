@@ -5,7 +5,7 @@ project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 derived="$project_dir/.build/release-xcode"
 output="$project_dir/../../dist"
 xcodebuild -project "$project_dir/KRDesk.xcodeproj" -scheme krdesk -configuration Release \
-    -destination 'generic/platform=macOS' -derivedDataPath "$derived" build
+    -destination 'generic/platform=macOS' -derivedDataPath "$derived" build "$@"
 app="$derived/Build/Products/Release/krdesk.app"
 mkdir -p "$output"
 architectures=$(xcrun lipo -archs "$app/Contents/MacOS/krdesk")

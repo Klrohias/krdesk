@@ -175,6 +175,8 @@ extension Wire.Input: Wire.ControlPayload {
             self.init(.scroll, pointer: try .init(protobuf: event.pointer), dx: try narrow(event.dx), dy: try narrow(event.dy))
         case .releaseAll:
             self.init(.releaseAll)
+        case .text(let text) where (1...900).contains(text.utf8.count):
+            self.init(.text, text: text)
         default:
             throw Wire.Error.badMessage
         }
@@ -211,6 +213,9 @@ extension Wire.Input: Wire.ControlPayload {
             }
         case .releaseAll:
             return .with { $0.releaseAll = .init() }
+        case .text:
+            guard let text, (1...900).contains(text.utf8.count) else { throw Wire.Error.badMessage }
+            return .with { $0.text = text }
         }
     }
 }

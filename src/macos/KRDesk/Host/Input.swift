@@ -65,7 +65,42 @@ final class InputInjector {
                 scroll?.post(tap: .cghidEventTap)
             }
         case .releaseAll: releaseAll()
+        case .text: if let text = event.text { insertText(text) }
         }
+    }
+
+    private func insertText(_ text: String) {
+        var units: [UInt16] = []
+        func flush() {
+            guard !units.isEmpty else { return }
+            for down in [true, false] {
+                guard let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down) else { continue }
+                event.flags = []
+                units.withUnsafeBufferPointer {
+                    event.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress)
+                }
+                event.post(tap: .cghidEventTap)
+            }
+            units.removeAll(keepingCapacity: true)
+        }
+        for character in text {
+            if let usage: UInt16 = switch character {
+            case "\t": 43
+            case "\n", "\r", "\r\n": 40
+            default: nil
+            } {
+                flush()
+                keyboard(usage, down: true)
+                keyboard(usage, down: false)
+                continue
+            }
+            for scalar in character.unicodeScalars {
+                let scalarUnits = String(scalar).utf16
+                if units.count + scalarUnits.count > 20 { flush() }
+                units.append(contentsOf: scalarUnits)
+            }
+        }
+        flush()
     }
 
     func move(_ pointer: Wire.Pointer, post: Bool = true) {

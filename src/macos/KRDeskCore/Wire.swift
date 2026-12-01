@@ -66,7 +66,7 @@ public enum Wire {
         }
     }
 
-    public enum InputKind: String, Sendable { case key, button, scroll, releaseAll }
+    public enum InputKind: String, Sendable { case key, button, scroll, releaseAll, text }
 
     public struct Input: Sendable {
         public let kind: InputKind
@@ -77,9 +77,10 @@ public enum Wire {
         public let dx: Int16?
         public let clicks: UInt8?
         public let dy: Int16?
+        public let text: String?
 
         public init(_ kind: InputKind, key: UInt16? = nil, down: Bool? = nil,
-                    button: UInt8? = nil, pointer: Pointer? = nil, dx: Int16? = nil, dy: Int16? = nil, clicks: UInt8? = nil) {
+                    button: UInt8? = nil, pointer: Pointer? = nil, dx: Int16? = nil, dy: Int16? = nil, clicks: UInt8? = nil, text: String? = nil) {
             self.kind = kind
             self.key = key
             self.down = down
@@ -88,6 +89,7 @@ public enum Wire {
             self.dx = dx
             self.clicks = clicks
             self.dy = dy
+            self.text = text
         }
     }
 

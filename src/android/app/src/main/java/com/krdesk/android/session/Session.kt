@@ -37,15 +37,16 @@ internal class Session(
     private val initial: Quality,
     surface: Surface,
     private val verified: () -> Unit,
-    private val connected: () -> Unit,
+    private val connected: (Boolean) -> Unit,
     private val status: (String) -> Unit,
     private val resolution: (Int, Int) -> Unit,
     private val audioError: () -> Unit,
 ) {
     private val stopped = AtomicBoolean()
-    private val control = Channel<Control>(64)
+    private val control = Channel<Sequence<Control>>(64)
     @Volatile private var connection: SessionConnection? = null
     @Volatile private var authenticated = false
+    @Volatile private var textInput = false
     private val video = VideoPlayback(surface,
         requestKeyframe = { send(Control(CONTROL_TYPE_KEYFRAME_REQUEST, Empty.getDefaultInstance())) },
         acknowledgeKeyframe = { send(Control(CONTROL_TYPE_KEYFRAME_ACK, it.reference())) },
@@ -72,14 +73,24 @@ internal class Session(
         sendInput(Input.newBuilder().setScroll(event).build())
     }
 
+    fun commitText(text: String) {
+        if (!textInput) return
+        if (text.isEmpty()) return
+        enqueue(committedTextChunks(text).map { part ->
+            Control(CONTROL_TYPE_INPUT, Input.newBuilder().setText(part).build())
+        })
+    }
+
     fun releaseInput() { sendInput(Input.newBuilder().setReleaseAll(Empty.getDefaultInstance()).build()) }
 
     private fun sendInput(event: Input) {
         send(Control(CONTROL_TYPE_INPUT, event))
     }
 
-    private fun send(message: Control) {
-        if (authenticated && !stopped.get() && !control.trySend(message).isSuccess) stop()
+    private fun send(message: Control) = enqueue(sequenceOf(message))
+
+    private fun enqueue(messages: Sequence<Control>) {
+        if (authenticated && !stopped.get() && !control.trySend(messages).isSuccess) stop()
     }
 
     fun move(point: RemotePointer) {
@@ -100,10 +111,10 @@ internal class Session(
             if (stopped.get()) return@coroutineScope
             verified()
             val stream = link.control
-            val hello = Hello.newBuilder().addAllCodecs(supportedCodecs).setSettings(initial.protobuf()).addFeatures("xor8").build()
+            val hello = Hello.newBuilder().addAllCodecs(supportedCodecs).setSettings(initial.protobuf()).addFeatures("xor8").addFeatures("text-input").build()
             stream.write(Control(CONTROL_TYPE_HELLO, hello))
             val writer = launch(Dispatchers.IO) {
-                for (message in control) stream.write(message)
+                for (batch in control) for (message in batch) stream.write(message)
             }
             var videoWorker: Job? = null
             var audioWorker: Job? = null
@@ -126,8 +137,9 @@ internal class Session(
                             selectedCodec = welcome.codec
                             check(selectedCodec in supportedCodecs && welcome.desktop == Desktop.DESKTOP_AVAILABLE) { "远程桌面不可用。" }
                             video.fec = "xor8" in welcome.featuresList
+                            textInput = "text-input" in welcome.featuresList
                             welcomed = true
-                            control.send(Control(CONTROL_TYPE_AUTHENTICATE, Authentication.newBuilder().setCode(code).build()))
+                            control.send(sequenceOf(Control(CONTROL_TYPE_AUTHENTICATE, Authentication.newBuilder().setCode(code).build())))
                         }
                         CONTROL_TYPE_AUTH_RESULT -> {
                             check(!authenticated)
@@ -138,7 +150,7 @@ internal class Session(
                             authenticated = true
                             videoWorker = launch(Dispatchers.IO) { video.play(link) }
                             audioWorker = launch(Dispatchers.IO) { playAudio(link) }
-                            connected()
+                            connected(textInput)
                             status("已连接，等待画面")
                         }
                         CONTROL_TYPE_SETTINGS_RESULT -> {

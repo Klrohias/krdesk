@@ -9,7 +9,6 @@ import androidx.compose.runtime.setValue
 import com.krdesk.android.device.DeviceHistory
 import com.krdesk.android.device.Endpoint
 import com.krdesk.android.input.InputMode
-import com.krdesk.android.input.usKey
 import com.krdesk.android.media.supportedCodecs
 import com.krdesk.android.protocol.RemotePointer
 import com.krdesk.android.session.Quality
@@ -46,6 +45,8 @@ internal class ViewerModel(context: Context, private val scope: CoroutineScope) 
     var error by mutableStateOf("")
         private set
     var status by mutableStateOf("")
+        private set
+    var supportsTextInput by mutableStateOf(false)
         private set
     var dimensions by mutableStateOf<Pair<Int, Int>?>(null)
         private set
@@ -144,9 +145,10 @@ internal class ViewerModel(context: Context, private val scope: CoroutineScope) 
                     }
                 }
             },
-            connected = {
+            connected = { textInput ->
                 scope.launch {
                     if (revision == current) {
+                        supportsTextInput = textInput
                         preferences.edit().putLong(DeviceHistory.key(requested.endpoint), System.currentTimeMillis()).apply()
                         devices = DeviceHistory.read(preferences.all)
                     }
@@ -183,6 +185,7 @@ internal class ViewerModel(context: Context, private val scope: CoroutineScope) 
         discovering = false
         active = false
         dimensions = null
+        supportsTextInput = false
         hasAudioError = false
     }
 
@@ -205,17 +208,12 @@ internal class ViewerModel(context: Context, private val scope: CoroutineScope) 
 
     fun key(usage: Int, down: Boolean) { session?.key(usage, down) }
     fun tapKey(usage: Int) { key(usage, true); key(usage, false) }
-    fun type(text: String) {
-        val keys = text.map { usKey(it) ?: return }
-        var shifted = false
-        for ((usage, shift) in keys) {
-            if (shift != shifted) {
-                key(225, shift)
-                shifted = shift
-            }
-            tapKey(usage)
-        }
-        if (shifted) key(225, false)
+    fun commitText(text: String) { session?.commitText(text) }
+
+    fun keyStroke(usage: Int, modifiers: List<Int>) {
+        modifiers.forEach { key(it, true) }
+        tapKey(usage)
+        modifiers.asReversed().forEach { key(it, false) }
     }
     fun scroll(point: RemotePointer, dx: Int, dy: Int) { session?.scroll(point, dx, dy) }
     fun releaseInput() { session?.releaseInput() }

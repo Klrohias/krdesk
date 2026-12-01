@@ -36,6 +36,8 @@ Advertise `xor8` in `Hello` and enable it only if returned in `Welcome`. Feature
 
 `Input` contains one event and its encoded body is limited to 1,024 bytes. Both key and button events carry `down` explicitly, including `false` for release. Repeat a key-down event for keyboard auto-repeat. Send the pointer coordinates with each button or scroll event so that control stream and DATAGRAM reordering cannot change the event's target. Compare wrapping sequence numbers using a half-range comparison and discard stale pointer movement.
 
+When both peers negotiate `text-input`, a viewer may send `Input.text` after authentication. Each event carries 1–900 UTF-8 bytes of committed IME text. A viewer splits longer commits on Unicode scalar boundaries. The host injects the text into the focused application, treating tab and line breaks as Tab and Enter. IME composition and candidate selection are local to the viewer. Hardware keys and the built-in keyboard still use HID input events.
+
 ## Datagram and recovery wire formats
 
 All integers are big-endian. A DATAGRAM application payload is at most 1150 bytes including the kind and header. Lower it as needed for the peer's transport limit and the path MTU. Video data uses a minimum shard size of 256 bytes. Video and audio PTS values are unsigned 64-bit microseconds from the same host capture origin.

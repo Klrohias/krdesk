@@ -12,6 +12,7 @@ final class HostSession {
     private var codec = Wire.Codec.h264
     private var settings = Wire.Settings.initial
     private var fec = false
+    private var textInput = false
     private var updating = false
 
     private enum Stage { case hello, code, active, closed }
@@ -82,8 +83,11 @@ final class HostSession {
                 self.codec = codec
                 settings = requested
                 fec = hello.features.contains("xor8")
+                textInput = hello.features.contains("text-input")
+                var features = fec ? ["xor8"] : []
+                if textInput { features.append("text-input") }
                 stage = .code
-                link.send(.welcome, Wire.Welcome(codec: codec, desktop: host.desktop, features: fec ? ["xor8"] : []))
+                link.send(.welcome, Wire.Welcome(codec: codec, desktop: host.desktop, features: features))
             case (.code, .authenticate):
                 let auth = try message.decode(Wire.Authentication.self)
                 let result = host.admit(auth.code, from: address, for: id)
@@ -100,7 +104,9 @@ final class HostSession {
                 capture?.acknowledge(try message.decode(Wire.FrameRef.self))
             case (.active, .input):
                 guard message.body.count <= 1024 else { throw Wire.Error.badLength }
-                if host.desktop == .available { injector?.receive(try message.decode(Wire.Input.self)) }
+                let input = try message.decode(Wire.Input.self)
+                guard input.kind != .text || textInput else { throw Wire.Error.unsupported }
+                if host.desktop == .available { injector?.receive(input) }
             case (.active, .ping):
                 link.send(.pong, try message.decode(Wire.Clock.self))
             case (_, .close):

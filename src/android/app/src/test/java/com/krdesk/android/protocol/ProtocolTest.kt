@@ -1,6 +1,7 @@
 package com.krdesk.android.protocol
 
 import com.krdesk.android.media.annexB
+import com.krdesk.android.session.committedTextChunks
 import com.krdesk.protocol.Authentication
 import com.krdesk.protocol.Codec
 import com.krdesk.protocol.ControlType.*
@@ -70,6 +71,17 @@ class ProtocolTest {
         assertEquals(accepted, Control.read(input).reply())
         assertEquals(rejected, Control.read(input).reply())
         assertEquals(-1, input.read())
+    }
+
+    @Test fun committedTextRespectsUtf8RecordLimitAndKeepsSupplementaryCharacters() {
+        val text = "中".repeat(299) + "🙂" + "文\n"
+        val chunks = committedTextChunks(text).toList()
+        assertEquals(listOf("中".repeat(299), "🙂文\n"), chunks)
+        assertTrue(chunks.all { it.toByteArray().size <= 900 })
+        val output = ByteArrayOutputStream()
+        Control(CONTROL_TYPE_INPUT, Input.newBuilder().setText("中文🙂").build()).write(output)
+        val record = Control.read(DataInputStream(ByteArrayInputStream(output.toByteArray())))
+        assertEquals("中文🙂", Input.parseFrom(record.body).text)
     }
 
     @Test fun pointerMatchesProtocolVector() {

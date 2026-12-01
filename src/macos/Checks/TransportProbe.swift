@@ -29,6 +29,20 @@ struct TransportProbe {
                 connections.withLock { $0[id] = nil }
             }
             link.control = { [weak link] record in
+                switch record.type {
+                case .hello:
+                    guard (try? record.decode(Wire.Hello.self).requestedSettings()) == .initial else { return }
+                    link?.send(.welcome, Wire.Welcome(codec: .h264, desktop: .available, features: []))
+                    return
+                case .authenticate:
+                    guard (try? record.decode(Wire.Authentication.self).code) == "probe" else { return }
+                    link?.send(.authResult, Wire.Reply(.accepted, settings: .initial))
+                    return
+                case .close:
+                    link?.stop()
+                    return
+                default: break
+                }
                 guard record.type == .ping, let clock = try? record.decode(Wire.Clock.self) else { return }
                 if clock.sequence == 17, link?.admissionSource == "unknown" {
                     receiver.fail(QUICError.channel)
@@ -66,12 +80,14 @@ struct TransportProbe {
                 return
             }
             link.send(.ping, Wire.Clock(17))
-            link.sendPointer(.init(sequence: 1, x: 8, y: 9))
         }
         link.closed = { if let error = $0 { receiver.fail(error) } }
-        link.control = { record in
+        link.control = { [weak link] record in
             guard record.type == .pong, let clock = try? record.decode(Wire.Clock.self) else { return }
-            if clock.sequence == 17 { receiver.mark("control") }
+            if clock.sequence == 17 {
+                receiver.mark("control")
+                link?.sendPointer(.init(sequence: 1, x: 8, y: 9))
+            }
             else { receiver.pong(clock.sequence) }
         }
         link.audio = { audio, _ in
@@ -93,8 +109,49 @@ struct TransportProbe {
             try runLoad(receiver: receiver, viewer: link)
         }
         try checkWrongPin(port: port)
+        let closed = DispatchSemaphore(value: 0)
+        link.queue.async { link.closed = { _ in closed.signal() } }
         link.stop()
+        guard closed.wait(timeout: .now() + 2) == .success else { throw QUICError.timeout }
+        try checkReconnect(port: port, pin: discovered)
         listener.stop()
+    }
+
+    private static func checkReconnect(port: UInt16, pin: DevicePin) throws {
+        for index in 0..<12 {
+            let connection = try QUICLink(host: "127.0.0.1", port: port, pin: pin)
+            let sequence = UInt32(100 + index)
+            let reply = DispatchSemaphore(value: 0)
+            let closed = DispatchSemaphore(value: 0)
+            let didReply = OSAllocatedUnfairLock(initialState: false)
+            connection.ready = { [weak connection] in
+                guard let connection, connection.controlStreamID == 0 else { reply.signal(); return }
+                connection.send(.hello, Wire.Hello(codecs: [.h264], settings: .initial, features: []))
+            }
+            connection.control = { [weak connection] record in
+                switch record.type {
+                case .welcome:
+                    guard (try? record.decode(Wire.Welcome.self).codec) == .h264 else { return }
+                    connection?.send(.authenticate, Wire.Authentication(code: "probe"))
+                case .authResult:
+                    guard (try? record.decode(Wire.Reply.self).result) == .accepted else { return }
+                    connection?.send(.ping, Wire.Clock(sequence))
+                case .pong:
+                    guard (try? record.decode(Wire.Clock.self).sequence) == sequence else { return }
+                    didReply.withLock { $0 = true }
+                    reply.signal()
+                default: break
+                }
+            }
+            connection.closed = { _ in closed.signal(); reply.signal() }
+            connection.start()
+            defer { connection.stop() }
+            guard reply.wait(timeout: .now() + 5) == .success, didReply.withLock({ $0 }) else { throw QUICError.channel }
+            connection.send(.close, Wire.Empty())
+            connection.stop(after: 0.2)
+            guard closed.wait(timeout: .now() + 2) == .success else { throw QUICError.timeout }
+        }
+        print("Verified 12 sequential reconnects on the same listener with stream 0, Hello/Welcome, authentication and Ping/Pong.")
     }
 
     private static func discoverFingerprint(port: UInt16) throws -> DevicePin {

@@ -128,5 +128,6 @@ message Input {
     Button button = 2;
     Scroll scroll = 3;
     Empty release_all = 4;
+    string text = 5; // Committed IME text. Requires the text-input feature.
   }
 }
