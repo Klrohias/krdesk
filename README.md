@@ -28,4 +28,10 @@ If **远程协助** shows **等待 macOS 授权** while both System Settings swi
 - `src/macos/Checks/run.sh media` checks VideoToolbox video and Opus audio with generated samples.
 - On two Macs, check IPv4/IPv6, correct and incorrect codes across all three modes, fingerprint mismatch, spoken audio and moving video, click/drag/keyboard, and live bitrate and frame-rate changes. Close the host's settings window during a session and verify the menu bar can disconnect it. With a physical host, check login item approval, login relaunch, screen lock, sleep, permission revocation, and reconnect after unlocking. Repeat on macOS 14 and an Intel Mac.
 
+## Android viewer
+
+Open `src/android` in Android Studio with JDK 17+ and Android SDK 36 installed. Run `./gradlew :app:assembleDebug :app:testDebugUnitTest` from that directory. The APK is written to `app/build/outputs/apk/debug/app-debug.apk` and runs on Android 14 or later.
+
+The Kotlin and Miuix Compose app acts as the viewer. Connect to an enabled macOS host using its address, UDP port and access code. Compare the SHA-256 fingerprint on first connection. The remote view supports tap, double tap, long press for right click, drag, a physical keyboard and a US-layout on-screen typing panel. Set bitrate and frame rate before connecting or from the remote toolbar.
+
 The wire protocol and fixtures live in [docs/protocol](docs/protocol/krdesk-1.md). The Windows implementation will live in `src/windows/`.
