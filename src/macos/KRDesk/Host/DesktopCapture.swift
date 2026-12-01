@@ -10,7 +10,7 @@ final class DesktopCapture {
     private let height: Int
     let displayID: CGDirectDisplayID
 
-    static func start(link: QUICLink, codec: Wire.Codec, settings: Wire.Settings, fec: Bool,
+    static func start(link: any SessionConnection, codec: Wire.Codec, settings: Wire.Settings, fec: Bool,
                       failed: @escaping @Sendable (Error) -> Void) async throws -> DesktopCapture {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first,
@@ -68,7 +68,7 @@ final class DesktopCapture {
 
 private final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     let queue = DispatchQueue(label: "com.krdesk.capture", qos: .userInteractive)
-    private let link: QUICLink
+    private let link: any SessionConnection
     private let audio: AudioEncoder
     private let fec: Bool
     private let failed: @Sendable (Error) -> Void
@@ -86,7 +86,7 @@ private final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate,
     private var waiting: Wire.FrameRef?
     private var recoveryAttempts = 0
 
-    init(link: QUICLink, encoder: VideoEncoder, settings: Wire.Settings, fec: Bool,
+    init(link: any SessionConnection, encoder: VideoEncoder, settings: Wire.Settings, fec: Bool,
          failed: @escaping @Sendable (Error) -> Void) throws {
         self.link = link
         self.encoder = encoder

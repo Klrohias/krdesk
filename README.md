@@ -19,10 +19,12 @@ Run one krdesk instance at a time. The Xcode and Applications copies share an in
 
 If **远程协助** shows **等待 macOS 授权** while both System Settings switches are on, use **设置 → 在访达中显示此副本** to identify the app to authorize. In **Screen & System Audio Recording** and **Accessibility**, remove the stale krdesk entry and add that exact `.app`. Quit krdesk from its menu bar icon and reopen the same copy. Ad-hoc signatures are tied to the build, so switching between Xcode builds and release ZIPs can require fresh approval. [Apple's code signing documentation](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)
 
+Control message schemas live in [`src/protocol`](src/protocol/README.md). Update the viewer and host together when switching from the earlier JSON control encoding.
+
 ## Xcode project
 
 - `src/macos/KRDesk` contains the app target, with SwiftUI scenes in `App`, views in `Views`, and the host, viewer, media and transport code in their own folders.
-- `src/macos/KRDeskCore` contains the wire protocol and access-code logic. `src/macos/KRDeskCoreTests` contains the protocol tests. The Xcode project and Swift package use these same sources.
+- `src/macos/KRDeskCore` contains the wire protocol and access-code logic. `src/macos/KRDeskCoreTests` contains the protocol tests. The Xcode project links this local Swift package. Both builds generate the Swift Protobuf bindings from the shared schema automatically.
 - `src/macos/Configuration` contains the app build settings, Info.plist and Opus module declaration. `src/macos/Scripts` contains the release and dependency setup scripts. `src/macos/Checks` contains the standalone smoke checks.
 
 ## Verify

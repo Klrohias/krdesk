@@ -42,7 +42,8 @@ public partial class ViewerWindow : Window
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
             timeout.CancelAfter(TimeSpan.FromSeconds(12));
             var handle = await canvas.Ready.WaitAsync(timeout.Token);
-            session = await ViewerSession.Open(endpoint, pin, code, requested, handle, verified, timeout.Token);
+            session = await ViewerSession.Open(async token => await QuicLink.Connect(endpoint, pin, token),
+                code, requested, handle, verified, timeout.Token);
             session.Configured += config => Dispatcher.InvokeAsync(() =>
             {
                 canvas.SetSize(config.Width, config.Height);
@@ -50,7 +51,7 @@ public partial class ViewerWindow : Window
             });
             session.SettingsChanged += reply => Dispatcher.InvokeAsync(() =>
             {
-                SetSettings(reply.Settings!.Value);
+                SetSettings(ControlPayload.DecodeSettings(reply.Settings));
                 if (reply.Result != Result.Accepted) Status.Text = ViewerSession.Describe(reply.Result);
                 ApplyButton.IsEnabled = true;
             });

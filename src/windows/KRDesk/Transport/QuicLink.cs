@@ -7,7 +7,7 @@ using KRDesk.Protocol;
 
 namespace KRDesk.Transport;
 
-internal sealed class QuicLink : IAsyncDisposable
+internal sealed class QuicLink : ISessionConnection
 {
     private readonly MsQuic api = MsQuic.Shared;
     private readonly Lock handles = new();
@@ -18,8 +18,8 @@ internal sealed class QuicLink : IAsyncDisposable
     private readonly TaskCompletionSource<QuicStream> controlReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Channel<Frame> recoveries = Lossy<Frame>(2);
     private readonly Channel<byte[]> video = Lossy<byte[]>(432);
-    private readonly Channel<byte[]> audio = Lossy<byte[]>(12);
-    private readonly Channel<byte[]> pointer = Lossy<byte[]>(1);
+    private readonly Channel<AudioPacket> audio = Lossy<AudioPacket>(12);
+    private readonly Channel<Pointer> pointer = Lossy<Pointer>(1);
     private GCHandle context;
     private nint handle;
     private Task? disposal;
@@ -41,12 +41,13 @@ internal sealed class QuicLink : IAsyncDisposable
             return reported >= 0 ? Math.Min(Wire.MaxDatagram, reported) : Volatile.Read(ref fallbackDatagramLimit);
         }
     }
-    internal ChannelReader<byte[]> Video => video.Reader;
-    internal ChannelReader<byte[]> Audio => audio.Reader;
-    internal ChannelReader<byte[]> Pointer => pointer.Reader;
-    internal ChannelReader<Frame> Recoveries => recoveries.Reader;
-    internal Task Ended => ended.Task;
-    internal Exception? Failure => error;
+    public bool SupportsVideo => DatagramLimit >= Wire.MinVideoDatagram;
+    public ChannelReader<byte[]> Video => video.Reader;
+    public ChannelReader<AudioPacket> Audio => audio.Reader;
+    public ChannelReader<Pointer> Pointer => pointer.Reader;
+    public ChannelReader<Frame> Recoveries => recoveries.Reader;
+    public Task Ended => ended.Task;
+    public Exception? Failure => error;
 
     private static Channel<T> Lossy<T>(int capacity) => Channel.CreateBounded<T>(new BoundedChannelOptions(capacity)
     {
@@ -107,9 +108,9 @@ internal sealed class QuicLink : IAsyncDisposable
         return result;
     }
 
-    internal Task WaitReady(CancellationToken token) => ready.Task.WaitAsync(token);
-    internal Task<QuicStream> Control(CancellationToken token) => controlReady.Task.WaitAsync(token);
-    internal void Fail(Exception cause)
+    public Task WaitReady(CancellationToken token) => ready.Task.WaitAsync(token);
+    public async Task<IControlChannel> Control(CancellationToken token) => await controlReady.Task.WaitAsync(token);
+    public void Fail(Exception cause)
     {
         Interlocked.CompareExchange(ref error, cause, null);
         Stop();
@@ -125,10 +126,15 @@ internal sealed class QuicLink : IAsyncDisposable
         }
     }
 
-    internal unsafe bool SendDatagram(byte[] bytes)
+    public bool SendVideo(Frame frame, bool fec) => Fragments.Send(frame, DatagramLimit, fec, SendVideoShard);
+    public bool SendAudio(AudioPacket packet) => SendDatagram(Wire.Packet(packet), DatagramKind.Audio);
+    public bool SendPointer(Pointer point) => SendDatagram(Wire.Packet(point), DatagramKind.Pointer);
+    private bool SendVideoShard(byte[] bytes) => SendDatagram(bytes, DatagramKind.Video);
+
+    private unsafe bool SendDatagram(byte[] bytes, DatagramKind channel)
     {
-        var kind = bytes[0] == 2 ? 1 : bytes[0];
-        var limit = kind switch { 1 => 256, 3 => 8, _ => 2 };
+        var kind = (int)channel;
+        var limit = channel switch { DatagramKind.Video => 256, DatagramKind.Audio => 8, _ => 2 };
         lock (handles)
         {
             if (closing || bytes.Length > DatagramLimit) return false;
@@ -138,7 +144,7 @@ internal sealed class QuicLink : IAsyncDisposable
                 return false;
             }
             var buffer = MsQuic.Allocate(bytes);
-            var status = api.Datagram(handle, buffer, kind != 1);
+            var status = api.Datagram(handle, buffer, channel != DatagramKind.Video);
             if (status >= 0) return true;
             MsQuic.Free((nint)buffer);
             Interlocked.Decrement(ref pending[kind]);
@@ -152,7 +158,7 @@ internal sealed class QuicLink : IAsyncDisposable
         }
     }
 
-    internal void SendRecovery(Frame frame)
+    public void SendRecovery(Frame frame)
     {
         lock (handles)
         {
@@ -163,7 +169,7 @@ internal sealed class QuicLink : IAsyncDisposable
         }
     }
 
-    internal void CancelRecovery()
+    public void CancelRecovery()
     {
         lock (handles) { recovery?.Abort(); recovery = null; }
     }
@@ -243,20 +249,15 @@ internal sealed class QuicLink : IAsyncDisposable
             case 11:
                 var data = (MsQuic.Buffer*)evt->First;
                 if (data->Length is < 1 or > Wire.MaxDatagram || (evt->Int & 1) != 0) break;
-                var writer = data->Data[0] switch
-                {
-                    1 or 2 when !host => video.Writer,
-                    3 when !host => audio.Writer,
-                    4 when host && data->Length == 9 => pointer.Writer,
-                    _ => null
-                };
-                writer?.TryWrite(new ReadOnlySpan<byte>(data->Data, (int)data->Length).ToArray());
+                RouteDatagram(new ReadOnlySpan<byte>(data->Data, (int)data->Length));
                 break;
             case 12:
                 if (evt->First != 0 && (evt->Int == 1 || evt->Int >= 3))
                 {
                     var sent = (MsQuic.Buffer*)evt->First;
-                    Interlocked.Decrement(ref pending[sent->Data[0] == 2 ? 1 : sent->Data[0]]);
+                    var kind = (DatagramKind)sent->Data[0];
+                    var channel = kind == DatagramKind.VideoParity ? DatagramKind.Video : kind;
+                    Interlocked.Decrement(ref pending[(int)channel]);
                     MsQuic.Free(evt->First);
                     evt->First = 0;
                 }
@@ -277,9 +278,25 @@ internal sealed class QuicLink : IAsyncDisposable
         }
         return 0;
     }
+
+    private void RouteDatagram(ReadOnlySpan<byte> bytes)
+    {
+        switch ((DatagramKind)bytes[0])
+        {
+            case DatagramKind.Video or DatagramKind.VideoParity when !host:
+                video.Writer.TryWrite(bytes.ToArray());
+                break;
+            case DatagramKind.Audio when !host && bytes.Length > Wire.AudioHeader:
+                audio.Writer.TryWrite(Wire.ReadAudio(bytes));
+                break;
+            case DatagramKind.Pointer when host && bytes.Length == Wire.PointerBytes:
+                pointer.Writer.TryWrite(Wire.ReadPointer(bytes));
+                break;
+        }
+    }
 }
 
-internal sealed class QuicStream
+internal sealed class QuicStream : IControlChannel
 {
     private readonly MsQuic api = MsQuic.Shared;
     private readonly QuicLink link;
@@ -300,7 +317,7 @@ internal sealed class QuicStream
         else if (inbound) recovery = new MemoryStream();
     }
 
-    internal ChannelReader<Wire.Control> Records => records.Reader;
+    public ChannelReader<Wire.Control> Records => records.Reader;
 
     internal static unsafe QuicStream Open(QuicLink link, nint connection, bool uni)
     {
@@ -330,7 +347,7 @@ internal sealed class QuicStream
         return stream;
     }
 
-    internal void Send<T>(Message type, T payload, bool fin = false) => Send(Wire.Record(type, payload), fin);
+    public void Send<T>(Message type, T payload, bool fin = false) => Send(Wire.Record(type, payload), fin);
 
     internal unsafe void Send(ReadOnlySpan<byte> bytes, bool fin = false)
     {
@@ -353,7 +370,7 @@ internal sealed class QuicStream
         }
     }
 
-    internal Task FinishSent(CancellationToken token) => sentFin.Task.WaitAsync(TimeSpan.FromMilliseconds(400), token);
+    public Task FinishSent(CancellationToken token) => sentFin.Task.WaitAsync(TimeSpan.FromMilliseconds(400), token);
     internal void Abort() { lock (handles) { if (handle != 0) api.AbortStream(handle); } }
 
     private static unsafe nint Address => (nint)(delegate* unmanaged<nint, nint, MsQuic.Event*, int>)&Callback;

@@ -24,13 +24,15 @@ mkdir -p "$output"
 target="$(uname -m)-apple-macosx14.0"
 cache="$output/modules"
 app="$project_dir/KRDesk"
-core="$output/libKRDeskCore.a"
-xcrun swiftc -swift-version 6 -target "$target" -module-cache-path "$cache" \
-    -emit-library -static -emit-module -module-name KRDeskCore "$project_dir"/KRDeskCore/*.swift -o "$core"
+swift build --package-path "$project_dir" --product KRDeskCore
+products=$(swift build --package-path "$project_dir" --show-bin-path)
+modules="$products"
+if [ -d "$products/Modules" ]; then modules="$products/Modules"; fi
+core="$products/libKRDeskCore.a"
 
 compile_probe() {
-    xcrun swiftc -swift-version 6 -target "$target" -module-cache-path "$cache" -I "$output" \
-        "$app/Transport/Identity.swift" "$app/Transport/QUIC.swift" "$@" "$core" -o "$output/probe"
+    xcrun swiftc -swift-version 6 -target "$target" -module-cache-path "$cache" -I "$modules" \
+        "$app"/Transport/*.swift "$@" "$core" -o "$output/probe"
 }
 
 if [ "$check" = media ]; then

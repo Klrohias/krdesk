@@ -15,6 +15,9 @@
   <ItemGroup>
     <InternalsVisibleTo Include="KRDesk.Checks" />
     <PackageDownload Include="Microsoft.Native.Quic.MsQuic.OpenSSL" Version="[2.5.12]" />
+    <PackageReference Include="Google.Protobuf" Version="3.36.2" />
+    <PackageReference Include="Grpc.Tools" Version="2.85.0" PrivateAssets="all" />
+    <Protobuf Include="../../protocol/control.proto" ProtoRoot="../../protocol" GrpcServices="None" />
     <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
     <PackageReference Include="Concentus" Version="2.2.2" />
     <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />

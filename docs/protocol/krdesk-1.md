@@ -1,6 +1,6 @@
 # krdesk/1
 
-krdesk carries an interactive desktop session over QUIC. A viewer initiates a connection to a host. UDP port 47321 is the default and the host can choose another port.
+krdesk carries an interactive desktop session over QUIC. A viewer initiates a connection to a host. UDP port 47321 is the default for direct connections and the host can choose another port. The [connection architecture](connection-architecture.md) describes how connection establishment hands off to the application session.
 
 ## Transport and authentication
 
@@ -14,39 +14,27 @@ The macOS host admits one viewer, reserves the session and rotates its temporary
 
 ## Control records
 
-Each record is a one-byte type, a big-endian unsigned 32-bit body length and that many bytes of UTF-8 JSON. The body is a JSON object from 2 to 65,536 bytes. Object key order is insignificant. Numbers in these schemas are integers. Integer fields are unsigned unless specified. A receiver can ignore extra JSON keys. Close on invalid framing, an unknown type or an invalid message for the current state.
+Each record starts with a one-byte `ControlType`, followed by a big-endian unsigned 32-bit body length and that many bytes of Protocol Buffers binary data. Body length is 0–65,536 bytes. [`src/protocol/control.proto`](../../src/protocol/control.proto) defines the type numbers and payloads. Close on invalid framing, unknown record types, malformed payloads or messages that are invalid for the current state. `Empty` normally serializes to zero bytes. Unknown Protobuf fields can be ignored. The ALPN and stream preface remain `krdesk/1` for this internal revision. Update both peers together when moving from the earlier JSON encoding.
 
-| ID | Message | Direction | JSON fields |
-|---:|---|---|---|
-| 1 | hello | Viewer → host | `codecs` array of `"h264"` or `"hevc"`, `settings` object, `features` array of strings |
-| 2 | welcome | Host → viewer | `codec`, `desktop`, `features` array of enabled features |
-| 3 | authenticate | Viewer → host | `code` string |
-| 4 | authResult | Host → viewer | `result`, `settings` on success |
-| 5 | settings | Viewer → host | `bitrate` u32 in bits/s, `fps` u16 |
-| 6 | settingsResult | Host → viewer | `result`, current `settings` |
-| 7 | videoConfig | Host → viewer | `generation` u32, `codec`, `width` u16, `height` u16, `parameterSets` array of base64-encoded NAL units |
-| 8 | keyframeRequest | Viewer → host | Empty object |
-| 9 | keyframeAck | Viewer → host | `generation` u32, `sequence` u32 |
-| 10 | input | Viewer → host | Fields described below |
-| 11 | status | Host → viewer | `desktop` |
-| 12 | ping | Viewer → host | `sequence` u32 |
-| 13 | pong | Host → viewer | `sequence` u32 |
-| 14 | close | Either | Empty object |
+| Payload | Control records | Direction |
+|---|---|---|
+| `Hello` | `hello` | Viewer → host |
+| `Welcome` | `welcome` | Host → viewer |
+| `Authentication` | `authenticate` | Viewer → host |
+| `Reply` | `authResult`, `settingsResult` | Host → viewer |
+| `Settings` | `settings` | Viewer → host |
+| `VideoConfig` | `videoConfig` | Host → viewer |
+| `Empty` | `keyframeRequest`, `close` | Viewer → host for `keyframeRequest`, either for `close` |
+| `FrameRef` | `keyframeAck` | Viewer → host |
+| `Input` | `input` | Viewer → host |
+| `Status` | `status` | Host → viewer |
+| `Clock` | `ping`, `pong` | Viewer → host for `ping`, host → viewer for `pong` |
 
-A settings object has `bitrate` and `fps` as in message 5. `desktop` is `available` or `unavailable`. `result` is `accepted`, `invalidCode`, `throttled`, `busy`, `unavailable`, `unsupported`, or `invalidSettings`. A failed settings change returns the settings that still apply. Send a new `videoConfig` and an initial recovery frame for a new generation. The macOS viewer and host support 30 and 60 fps and use 500,000–50,000,000 bit/s for the video target. The wire fields also represent higher rates and do not depend on the macOS UI presets.
+`Hello` carries the requested settings. Unknown codec values in its offer can be skipped. `Welcome` selects a concrete offered codec and reports a concrete desktop state. `authResult` includes the applied settings on success. `settingsResult` always carries the settings in effect after the request. The macOS viewer and host support 30 and 60 fps and use 500,000–50,000,000 bit/s for the video target. Send a new `videoConfig` and an initial recovery frame for a new generation.
 
-The only v1 feature string is `xor8`. Advertise support in `hello` and enable it only when returned in `welcome`. The `features` mechanism is also the extension point for relative pointer input, gamepads, additional recovery schemes and desktop capabilities.
+Advertise `xor8` in `Hello` and enable it only if returned in `Welcome`. Feature strings are the extension point for relative pointer input, gamepads, additional recovery schemes and desktop capabilities.
 
-For input, `kind` selects the fields below. Send button coordinates with each event so that control stream and datagram reordering cannot change the target of a click.
-
-| Kind | Additional fields |
-|---|---|
-| `key` | `key` u16 USB HID keyboard usage on page 0x07, `down` boolean. Repeat a down event for keyboard auto-repeat. |
-| `button` | `button` u8 (0 left, 1 right, 2 middle), `down` boolean, `pointer` object, optional `clicks` u8 (defaults to 1) |
-| `scroll` | `pointer` object, `dx` and `dy` signed i16 scroll deltas in pixels |
-| `releaseAll` | No additional fields |
-
-A `pointer` object has `sequence` u32, `x` u16 and `y` u16 with 0–65535 normalized coordinates, origin at the top-left of the captured display. Compare wrapping sequence numbers using a half-range comparison and discard stale pointer movement.
+`Input` contains one event and its encoded body is limited to 1,024 bytes. Both key and button events carry `down` explicitly, including `false` for release. Repeat a key-down event for keyboard auto-repeat. Send the pointer coordinates with each button or scroll event so that control stream and DATAGRAM reordering cannot change the event's target. Compare wrapping sequence numbers using a half-range comparison and discard stale pointer movement.
 
 ## Datagram and recovery wire formats
 

@@ -19,7 +19,7 @@ struct TransportProbe {
         let load = CommandLine.arguments.contains("--load")
         let identity = try DeviceIdentity.make(P256.Signing.PrivateKey())
         let port = UInt16.random(in: 49_152...65_535)
-        let connections = OSAllocatedUnfairLock(initialState: [UUID: QUICLink]())
+        let connections = OSAllocatedUnfairLock(initialState: [UUID: any SessionConnection]())
         let listener = try QUICListener(port: port, identity: identity, bindHost: "127.0.0.1", accepted: { link in
             let id = UUID()
             connections.withLock { $0[id] = link }
@@ -30,7 +30,7 @@ struct TransportProbe {
             }
             link.control = { [weak link] record in
                 guard record.type == .ping, let clock = try? record.decode(Wire.Clock.self) else { return }
-                if clock.sequence == 17, link?.peerAddress == "unknown" {
+                if clock.sequence == 17, link?.admissionSource == "unknown" {
                     receiver.fail(QUICError.channel)
                     return
                 }
@@ -41,8 +41,8 @@ struct TransportProbe {
                                             payload: Data(repeating: 0xab, count: 180_000))
                 link?.sendRecovery(frame)
             }
-            link.datagram = { data, _ in
-                if let pointer = try? Wire.Pointer(datagram: data), pointer.x == 8 { receiver.mark("client datagram") }
+            link.pointer = { pointer, _ in
+                if pointer.x == 8 { receiver.mark("client datagram") }
             }
             link.start()
         }, state: { state in
@@ -70,10 +70,10 @@ struct TransportProbe {
             if clock.sequence == 17 { receiver.mark("control") }
             else { receiver.pong(clock.sequence) }
         }
-        link.datagram = { data, _ in
-            if let audio = try? Wire.AudioPacket(datagram: data), audio.sequence == 19 { receiver.mark("server datagram") }
-            if load, let fragment = try? Wire.Fragment(datagram: data) { receiver.fragment(fragment) }
+        link.audio = { audio, _ in
+            if audio.sequence == 19 { receiver.mark("server datagram") }
         }
+        if load { link.video = { fragment, _, _ in receiver.fragment(fragment) } }
         link.recovery = { frame in
             if frame.keyframe, frame.payload == Data(repeating: 0xab, count: 180_000) { receiver.mark("recovery") }
         }
@@ -165,11 +165,11 @@ private final class Probe: @unchecked Sendable {
     private var pingRTTs: [UInt64] = []
     private var received: Set<String> = []
     private var failure: Error?
-    private var link: QUICLink?
+    private var link: (any SessionConnection)?
 
     init() { reassembly.reset(generation: 2) }
 
-    func host() -> QUICLink? { lock.withLock { link } }
+    func host() -> (any SessionConnection)? { lock.withLock { link } }
     func sentPing(_ sequence: UInt32) { lock.withLock { pingTimes[sequence] = uptimeMicroseconds() } }
     func pong(_ sequence: UInt32) {
         lock.withLock {
@@ -186,7 +186,7 @@ private final class Probe: @unchecked Sendable {
     }
     func loadResult() -> (frames: Int, pings: [UInt64]) { lock.withLock { (frames, pingRTTs) } }
 
-    func hold(_ link: QUICLink) { lock.withLock { self.link = link } }
+    func hold(_ link: any SessionConnection) { lock.withLock { self.link = link } }
     func snapshot() -> Set<String> { lock.withLock { received } }
     func check() throws {
         if let error = lock.withLock({ failure }) { throw error }

@@ -4,6 +4,7 @@ import SwiftUI
 struct AssistanceView: View {
     let host: HostController
     let client: ClientController
+    @Binding var focusConnectionCode: Bool
     let openSettings: () -> Void
 
     var body: some View {
@@ -13,7 +14,7 @@ struct AssistanceView: View {
             HStack(alignment: .top, spacing: 18) {
                 IncomingCard(host: host, openSettings: openSettings)
                     .frame(maxWidth: .infinity)
-                ConnectView(client: client)
+                ConnectView(client: client, focusConnectionCode: $focusConnectionCode)
                     .frame(maxWidth: .infinity)
             }
         }

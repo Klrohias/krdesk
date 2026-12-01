@@ -7,6 +7,11 @@
         "resolved": "2.2.2",
         "contentHash": "2B9YmHPKO+k7YpAAnqmiXwiMJnfjfj1C868RszOll2iZWLnGTAiC1q21L/d7CvTan7T+hyqU8dR0Dcy3cpjVfQ=="
       },
+      "Google.Protobuf": {
+        "type": "Transitive",
+        "resolved": "3.36.2",
+        "contentHash": "Ci1q1iJg74qAE5riTA2FbMS0wPbpruPQI/JQ9DrAsRo2VsSxgt1e/pmxGxgrci+pXJEgrSYg2vPl8rrStZkclQ=="
+      },
       "NAudio.Core": {
         "type": "Transitive",
         "resolved": "2.2.1",
@@ -79,6 +84,7 @@
         "type": "Project",
         "dependencies": {
           "Concentus": "[2.2.2, )",
+          "Google.Protobuf": "[3.36.2, )",
           "NAudio.Wasapi": "[2.2.1, )",
           "Vortice.Direct3D11": "[3.8.3, )",
           "Vortice.MediaFoundation": "[3.8.3, )"

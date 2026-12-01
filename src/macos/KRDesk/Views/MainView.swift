@@ -3,26 +3,47 @@ import SwiftUI
 struct MainView: View {
     let host: HostController
     let client: ClientController
-    @State private var destination = Destination.assistance
+    @State private var destination: Destination? = .assistance
+    @State private var focusConnectionCode = false
     @Environment(\.openWindow) private var openWindow
 
     private enum Destination: String, CaseIterable, Identifiable {
         case assistance = "远程协助"
+        case devices = "设备列表"
         case settings = "设置"
 
         var id: Self { self }
-        var icon: String { self == .assistance ? "display.2" : "gearshape" }
+        var icon: String {
+            switch self {
+            case .assistance: "display.2"
+            case .devices: "laptopcomputer"
+            case .settings: "gearshape"
+            }
+        }
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar
-            Divider()
+        NavigationSplitView {
+            List(Destination.allCases, selection: $destination) { item in
+                Label(item.rawValue, systemImage: item.icon)
+                    .tag(item)
+            }
+            .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(min: 165, ideal: 190, max: 235)
+        } detail: {
             ScrollView {
                 Group {
-                    switch destination {
+                    switch destination ?? .assistance {
                     case .assistance:
-                        AssistanceView(host: host, client: client) { destination = .settings }
+                        AssistanceView(host: host, client: client, focusConnectionCode: $focusConnectionCode) {
+                            destination = .settings
+                        }
+                    case .devices:
+                        RecentDevicesView(client: client) { target in
+                            guard client.prepareConnection(to: target) else { return }
+                            focusConnectionCode = true
+                            destination = .assistance
+                        }
                     case .settings:
                         SettingsView(host: host, client: client)
                     }
@@ -31,8 +52,8 @@ struct MainView: View {
                 .padding(32)
                 .frame(maxWidth: .infinity, alignment: .top)
             }
-            .background(Color(nsColor: .windowBackgroundColor))
         }
+        .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 860, minHeight: 580)
         .tint(DeskStyle.accent)
         .sheet(isPresented: Binding(get: { client.deviceConfirmation != nil }, set: { presented in
@@ -44,53 +65,6 @@ struct MainView: View {
                 }
             }
         }
-    }
-
-    private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 11) {
-                Image(systemName: "display")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
-                    .background(DeskStyle.accent.gradient, in: .rect(cornerRadius: 11))
-                    .accessibilityHidden(true)
-                Text("krdesk").font(.system(size: 22, weight: .bold))
-            }
-            .padding(.horizontal, 8)
-            .padding(.bottom, 32)
-
-            ForEach(Destination.allCases) { item in
-                Button {
-                    destination = item
-                } label: {
-                    HStack(spacing: 11) {
-                        Image(systemName: item.icon)
-                            .font(.system(size: 16))
-                            .frame(width: 22)
-                            .accessibilityHidden(true)
-                        Text(item.rawValue)
-                        Spacer(minLength: 0)
-                    }
-                    .font(.system(size: 14, weight: destination == item ? .semibold : .medium))
-                    .foregroundStyle(destination == item ? DeskStyle.accent : Color.primary)
-                    .padding(.horizontal, 11)
-                    .frame(height: 42)
-                    .background(destination == item ? DeskStyle.accent.opacity(0.13) : .clear,
-                                in: .rect(cornerRadius: 10))
-                    .contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(destination == item ? .isSelected : [])
-                .padding(.bottom, 4)
-            }
-            Spacer()
-        }
-        .padding(.horizontal, 15)
-        .padding(.top, 27)
-        .frame(width: 178)
-        .frame(maxHeight: .infinity, alignment: .topLeading)
-        .background(.regularMaterial)
     }
 }
 

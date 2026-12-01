@@ -36,7 +36,7 @@ private func parameters() -> NWProtocolQUIC.Options {
     return options
 }
 
-final class DeviceFingerprintProbe: @unchecked Sendable {
+final class DeviceFingerprintProbe: DeviceIdentityProbe, @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.krdesk.device-fingerprint", qos: .userInitiated)
     private let endpoint: NWEndpoint
     private var group: NWConnectionGroup?
@@ -90,12 +90,12 @@ final class DeviceFingerprintProbe: @unchecked Sendable {
     }
 }
 
-final class QUICListener {
+final class QUICListener: IncomingConnections {
     private let listener: NWListener
 
     init(port: UInt16, identity: DeviceIdentity, bindHost: NWEndpoint.Host? = nil,
-         accepted: @escaping @Sendable (QUICLink) -> Void,
-         state: @escaping @Sendable (NWListener.State) -> Void) throws {
+         accepted: @escaping @Sendable (any SessionConnection) -> Void,
+         state: @escaping @Sendable (IncomingConnectionState) -> Void) throws {
         let options = parameters()
         guard let tlsIdentity = sec_identity_create(identity.identity) else { throw QUICError.identity }
         sec_protocol_options_set_local_identity(options.securityProtocolOptions, tlsIdentity)
@@ -108,7 +108,14 @@ final class QUICListener {
             listener = try NWListener(using: configuration, on: port)
         }
         listener.newConnectionGroupHandler = { accepted(QUICLink(serverGroup: $0)) }
-        listener.stateUpdateHandler = state
+        listener.stateUpdateHandler = { update in
+            switch update {
+            case .ready: state(.ready)
+            case .waiting(let error): state(.waiting(error))
+            case .failed(let error): state(.failed(error))
+            default: break
+            }
+        }
         listener.start(queue: DispatchQueue(label: "com.krdesk.listener", qos: .userInitiated))
     }
 
@@ -116,7 +123,7 @@ final class QUICListener {
     deinit { listener.cancel() }
 }
 
-final class QUICLink: @unchecked Sendable {
+final class QUICLink: SessionConnection, @unchecked Sendable {
     let queue: DispatchQueue
     private let group: NWConnectionGroup
     private let server: Bool
@@ -140,7 +147,9 @@ final class QUICLink: @unchecked Sendable {
 
     var ready: (() -> Void)?
     var control: ((Wire.Control) -> Void)?
-    var datagram: ((Data, UInt64) -> Void)?
+    var video: ((Wire.Fragment, Int, UInt64) -> Void)?
+    var audio: ((Wire.AudioPacket, UInt64) -> Void)?
+    var pointer: ((Wire.Pointer, UInt64) -> Void)?
     var recovery: ((Wire.VideoFrame) -> Void)?
     var closed: ((Error?) -> Void)?
 
@@ -155,7 +164,7 @@ final class QUICLink: @unchecked Sendable {
         init(_ stream: NWConnection) { self.stream = stream }
     }
 
-    var peerAddress: String {
+    var admissionSource: String {
         let endpoint = stream?.currentPath?.remoteEndpoint ?? stream?.endpoint
         if case .hostPort(let name, _) = endpoint { return String(describing: name) }
         return "unknown"
@@ -203,7 +212,7 @@ final class QUICLink: @unchecked Sendable {
         queue.asyncAfter(deadline: .now() + seconds) { [self] in finish(nil) }
     }
 
-    func send<T: Encodable>(_ type: Wire.Message, _ value: T) {
+    func send<T: Wire.ControlPayload>(_ type: Wire.Message, _ value: T) {
         guard let record = try? Wire.control(type, value) else { return }
         queue.async { [weak self] in
             guard let self, let stream = self.stream, !self.stopped else { return }
@@ -435,9 +444,24 @@ final class QUICLink: @unchecked Sendable {
             if let error { self.finish(error); return }
             if let bytes, (1...Wire.maximumDatagramBytes).contains(bytes.count) {
                 self.lastReceive = uptimeMicroseconds()
-                self.datagram?(bytes, self.lastReceive)
+                self.routeDatagram(bytes, arrival: self.lastReceive)
             }
             self.receiveDatagram(connection)
+        }
+    }
+
+    private func routeDatagram(_ bytes: Data, arrival: UInt64) {
+        switch bytes.first.flatMap(Wire.DatagramKind.init(rawValue:)) {
+        case .video, .videoParity:
+            guard !server, let video, let fragment = try? Wire.Fragment(datagram: bytes) else { return }
+            video(fragment, bytes.count, arrival)
+        case .audio where !server:
+            guard let audio, let packet = try? Wire.AudioPacket(datagram: bytes) else { return }
+            audio(packet, arrival)
+        case .pointer where server:
+            guard let pointer, let point = try? Wire.Pointer(datagram: bytes) else { return }
+            pointer(point, arrival)
+        default: break
         }
     }
 
@@ -487,8 +511,20 @@ final class QUICLink: @unchecked Sendable {
         closed?(error)
         ready = nil
         control = nil
-        datagram = nil
+        video = nil
+        audio = nil
+        pointer = nil
         recovery = nil
         closed = nil
+    }
+}
+
+struct DirectQUICConnections: ViewerConnectionProvider {
+    func probe(host: String, port: UInt16) throws -> any DeviceIdentityProbe {
+        try DeviceFingerprintProbe(host: host, port: port)
+    }
+
+    func connect(host: String, port: UInt16, pin: DevicePin) throws -> any SessionConnection {
+        try QUICLink(host: host, port: port, pin: pin)
     }
 }

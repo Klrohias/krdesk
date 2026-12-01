@@ -1,6 +1,5 @@
 import AppKit
 import KRDeskCore
-import Network
 import Observation
 import ServiceManagement
 
@@ -21,7 +20,7 @@ final class HostController {
     private(set) var status = "接入未开启"
     private(set) var error = ""
 
-    @ObservationIgnored private var listener: QUICListener?
+    @ObservationIgnored private var listener: (any IncomingConnections)?
     @ObservationIgnored private var listenerID: UUID?
     @ObservationIgnored private var sessions: [UUID: HostSession] = [:]
     @ObservationIgnored private var current: UUID?
@@ -153,7 +152,7 @@ final class HostController {
         let input = CGPreflightPostEventAccess()
         if screenPermission != screen { screenPermission = screen }
         if inputPermission != input { inputPermission = input }
-        if !listening { updateInactiveStatus() }
+        if !listening, !connected { updateInactiveStatus() }
     }
 
     private func updateInactiveStatus() {
@@ -204,7 +203,7 @@ final class HostController {
         refreshPermissions()
         let fixed = fixed
         let result = gate.admit(code, source: source, nowSeconds: uptimeMicroseconds() / 1_000_000,
-                                desktopAvailable: desktop == .available && listener != nil,
+                                desktopAvailable: desktop == .available && sessions[id] != nil,
                                 matchesFixed: { fixed?.matches($0) == true })
         if result == .accepted {
             current = id
@@ -222,17 +221,17 @@ final class HostController {
         connected = false
         gate.endSession()
         if let error { self.error = error.localizedDescription }
-        if listening { updateListeningStatus() }
+        if listening { updateListeningStatus() } else { updateInactiveStatus() }
     }
 
-    private func accept(_ link: QUICLink) {
+    func accept(_ link: any SessionConnection) {
         guard sessions.count < 8 else { link.stop(); return }
         let session = HostSession(link: link, host: self)
         sessions[session.id] = session
         session.start()
     }
 
-    private func changed(_ state: NWListener.State, port: UInt16) {
+    private func changed(_ state: IncomingConnectionState, port: UInt16) {
         switch state {
         case .ready:
             UserDefaults.standard.set(true, forKey: "hostEnabled")
@@ -243,7 +242,6 @@ final class HostController {
             stop(persist: false)
         case .waiting(let error):
             self.error = "UDP \(port): \(error.localizedDescription)"
-        default: break
         }
     }
 
@@ -288,159 +286,6 @@ final class HostController {
     private func openPrivacy(_ pane: String) {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_\(pane)") {
             NSWorkspace.shared.open(url)
-        }
-    }
-}
-
-@MainActor
-private final class HostSession {
-    let id = UUID()
-    private let link: QUICLink
-    private weak var host: HostController?
-    private var stage = Stage.hello
-    private var capture: DesktopCapture?
-    private var injector: InputInjector?
-    private var codec = Wire.Codec.h264
-    private var settings = Wire.Settings.initial
-    private var fec = false
-    private var updating = false
-
-    private enum Stage { case hello, code, active, closed }
-
-    init(link: QUICLink, host: HostController) {
-        self.link = link
-        self.host = host
-    }
-
-    func start() {
-        let controlCapacity = DispatchSemaphore(value: 24)
-        link.control = { [weak self, weak link] message in
-            guard controlCapacity.wait(timeout: .now()) == .success else { link?.stop(); return }
-            let address = link?.peerAddress ?? "unknown"
-            DispatchQueue.main.async {
-                defer { controlCapacity.signal() }
-                self?.receive(message, address: address)
-            }
-        }
-        var lastMovement: UInt64 = 0
-        link.datagram = { [weak self] bytes, now in
-            guard now - lastMovement >= 3_000, let pointer = try? Wire.Pointer(datagram: bytes) else { return }
-            lastMovement = now
-            DispatchQueue.main.async {
-                guard let self, self.stage == .active, self.host?.desktop == .available else { return }
-                self.injector?.move(pointer)
-            }
-        }
-        link.closed = { [weak self] error in
-            DispatchQueue.main.async { self?.terminate(error: error) }
-        }
-        link.start()
-        Task { [weak self] in
-            try? await Task.sleep(for: .seconds(8))
-            guard let self, self.stage == .hello || self.stage == .code else { return }
-            self.terminate()
-        }
-    }
-
-    func desktopUnavailable() {
-        link.send(.status, Wire.Status(.unavailable))
-        terminate(delay: 0.25)
-    }
-
-    func terminate(error: Error? = nil, delay: Double = 0) {
-        guard stage != .closed else { return }
-        stage = .closed
-        injector?.releaseAll()
-        injector = nil
-        capture?.stop()
-        capture = nil
-        link.stop(after: delay)
-        host?.ended(id, error: error)
-    }
-
-    private func receive(_ message: Wire.Control, address: String) {
-        guard let host, stage != .closed else { return }
-        do {
-            switch (stage, message.type) {
-            case (.hello, .hello):
-                let hello = try message.decode(Wire.Hello.self)
-                guard hello.settings.supportedByMac, let codec = host.negotiate(hello) else {
-                    link.send(.authResult, Wire.Reply(hello.settings.supportedByMac ? .unsupported : .invalidSettings))
-                    terminate(delay: 0.25)
-                    return
-                }
-                self.codec = codec
-                settings = hello.settings
-                fec = hello.features.contains("xor8")
-                stage = .code
-                link.send(.welcome, Wire.Welcome(codec: codec, desktop: host.desktop, features: fec ? ["xor8"] : []))
-            case (.code, .authenticate):
-                let auth = try message.decode(Wire.Authentication.self)
-                let result = host.admit(auth.code, from: address, for: id)
-                link.send(.authResult, Wire.Reply(result, settings: result == .accepted ? settings : nil))
-                guard result == .accepted else { terminate(delay: 0.25); return }
-                stage = .active
-                startCapture()
-            case (.active, .settings):
-                update(try message.decode(Wire.Settings.self))
-            case (.active, .keyframeRequest):
-                _ = try message.decode(Wire.Empty.self)
-                capture?.requestKeyframe()
-            case (.active, .keyframeAck):
-                capture?.acknowledge(try message.decode(Wire.FrameRef.self))
-            case (.active, .input):
-                guard message.body.count <= 1024 else { throw Wire.Error.badLength }
-                if host.desktop == .available { injector?.receive(try message.decode(Wire.Input.self)) }
-            case (.active, .ping):
-                link.send(.pong, try message.decode(Wire.Clock.self))
-            case (_, .close):
-                terminate()
-            default:
-                throw Wire.Error.badMessage
-            }
-        } catch { terminate(error: stage == .active ? error : nil) }
-    }
-
-    private func startCapture() {
-        let codec = codec
-        let settings = settings
-        let link = link
-        let fec = fec
-        Task { [weak self] in
-            do {
-                let capture = try await DesktopCapture.start(link: link, codec: codec, settings: settings, fec: fec) {
-                    [weak self] error in
-                    DispatchQueue.main.async {
-                        self?.link.send(.status, Wire.Status(.unavailable))
-                        self?.terminate(error: error, delay: 0.25)
-                    }
-                }
-                guard let self, self.stage == .active, self.host?.desktop == .available else { capture.stop(); return }
-                self.capture = capture
-                self.injector = InputInjector(display: capture.displayID)
-            } catch {
-                self?.link.send(.status, Wire.Status(.unavailable))
-                self?.terminate(error: error, delay: 0.25)
-            }
-        }
-    }
-
-    private func update(_ requested: Wire.Settings) {
-        guard requested.supportedByMac else { link.send(.settingsResult, Wire.Reply(.invalidSettings, settings: settings)); return }
-        guard !updating, let capture else { link.send(.settingsResult, Wire.Reply(.busy, settings: settings)); return }
-        if requested == settings { link.send(.settingsResult, Wire.Reply(.accepted, settings: settings)); return }
-        updating = true
-        Task { [weak self] in
-            guard let self else { return }
-            defer { self.updating = false }
-            do {
-                try await capture.update(requested, codec: self.codec)
-                guard self.stage == .active else { return }
-                self.settings = requested
-                self.link.send(.settingsResult, Wire.Reply(.accepted, settings: requested))
-            } catch {
-                self.link.send(.settingsResult, Wire.Reply(.invalidSettings, settings: self.settings))
-            }
         }
     }
 }

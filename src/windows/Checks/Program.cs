@@ -1,3 +1,7 @@
+using Proto = KRDesk.Protocol.Protobuf;
+using Message = KRDesk.Protocol.Protobuf.ControlType;
+using Result = KRDesk.Protocol.Protobuf.Result;
+using DesktopState = KRDesk.Protocol.Protobuf.Desktop;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
@@ -64,22 +68,48 @@ static void Verify(bool pass, string check)
 static void Vectors()
 {
     var fixture = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "test-vectors.md"));
-    var vectors = Regex.Matches(fixture, @"`([0-9a-f]{18,})`").Select(match => Convert.FromHexString(match.Groups[1].Value)).ToArray();
-    Verify(vectors.Length == 5, "Protocol fixture count");
+    var vectors = Regex.Matches(fixture, @"`([0-9a-f]+)` \|\r?$", RegexOptions.Multiline)
+        .Select(match => Convert.FromHexString(match.Groups[1].Value)).ToArray();
+    Verify(vectors.Length == 13, "Protocol fixture count");
     Verify(Wire.Record(Message.Settings, Settings.Default).AsSpan().SequenceEqual(vectors[0]), "Settings vector");
-    Verify(Wire.Packet(new Pointer(4, 32768, 65535)).AsSpan().SequenceEqual(vectors[1]), "Pointer vector");
-    Verify(Wire.Packet(new AudioPacket(1, 10_000, [0xfc, 0xff, 0xfe])).AsSpan().SequenceEqual(vectors[2]), "Audio vector");
+    Verify(Wire.Record(Message.KeyframeRequest, new Proto.Empty()).AsSpan().SequenceEqual(vectors[1]), "Empty control vector");
+    var pointer = new Pointer(4, 32768, 65535);
+    var scroll = new Input(InputKind.Scroll, Pointer: pointer, Dx: -3, Dy: 8);
+    var release = new Input(InputKind.Key, Key: 4, Down: false);
+    Verify(Wire.Record(Message.Input, scroll).AsSpan().SequenceEqual(vectors[2]), "Scroll control vector");
+    Verify(Wire.Record(Message.Input, release).AsSpan().SequenceEqual(vectors[3]), "Key release control vector");
+    Verify(Wire.Packet(pointer).AsSpan().SequenceEqual(vectors[4]), "Pointer vector");
+    Verify(Wire.Packet(new AudioPacket(1, 10_000, [0xfc, 0xff, 0xfe])).AsSpan().SequenceEqual(vectors[5]), "Audio vector");
     var fixtureFrame = new Frame(new(1, 3), 10_000, true, [0, 0, 0, 2, 0x65, 0x88]);
-    Verify(Wire.Recovery(fixtureFrame).AsSpan().SequenceEqual(vectors[3]), "Recovery vector");
-    Verify(Fragments.Send(fixtureFrame, 256 + Wire.VideoHeader, false, packet => packet.AsSpan().SequenceEqual(vectors[4])), "Shard vector");
-    var joined = Wire.Preface.ToArray().Concat(vectors[0]).Concat(vectors[0]).ToArray();
+    Verify(Wire.Recovery(fixtureFrame).AsSpan().SequenceEqual(vectors[6]), "Recovery vector");
+    Verify(Fragments.Send(fixtureFrame, 256 + Wire.VideoHeader, false, packet => packet.AsSpan().SequenceEqual(vectors[7])), "Shard vector");
+    var hello = new Proto.Hello
+    {
+        Codecs = { Proto.Codec.H264, Proto.Codec.Hevc }, Settings = ControlPayload.EncodeSettings(Settings.Default), Features = { Wire.Xor }
+    };
+    var welcome = new Proto.Welcome { Codec = Wire.H264, Desktop = DesktopState.Available, Features = { Wire.Xor } };
+    var auth = new Proto.Authentication { Code = "00112233" };
+    var accepted = new Proto.Reply { Result = Result.Accepted, Settings = hello.Settings };
+    var rejected = new Proto.Reply { Result = Result.InvalidCode };
+    Verify(Wire.Record(Message.Hello, hello).AsSpan().SequenceEqual(vectors[8]), "Hello vector");
+    Verify(Wire.Record(Message.Welcome, welcome).AsSpan().SequenceEqual(vectors[9]), "Welcome vector");
+    Verify(Wire.Record(Message.Authenticate, auth).AsSpan().SequenceEqual(vectors[10]), "Authenticate vector");
+    Verify(Wire.Record(Message.AuthResult, accepted).AsSpan().SequenceEqual(vectors[11]), "Accepted vector");
+    Verify(Wire.Record(Message.AuthResult, rejected).AsSpan().SequenceEqual(vectors[12]), "Rejected vector");
+    var handshake = new List<Wire.Control>();
+    new Wire.ControlReader(false).Receive(vectors.Skip(8).SelectMany(record => record).ToArray(), handshake.Add);
+    Verify(handshake.Count == 5 && handshake[0].Read<Proto.Hello>().Equals(hello) && handshake[1].Read<Proto.Welcome>().Equals(welcome) &&
+        handshake[2].Read<Proto.Authentication>().Equals(auth) && handshake[3].Read<Proto.Reply>().Equals(accepted) &&
+        handshake[4].Read<Proto.Reply>().Equals(rejected), "Handshake control payloads");
+    var joined = Wire.Preface.ToArray().Concat(vectors.Take(4).SelectMany(record => record)).ToArray();
     for (var split = 0; split <= joined.Length; split++)
     {
         var decoder = new Wire.ControlReader(true);
         var records = new List<Wire.Control>();
         decoder.Receive(joined.AsSpan(0, split), records.Add);
         decoder.Receive(joined.AsSpan(split), records.Add);
-        Verify(records.Count == 2 && records.All(record => record.Type == Message.Settings && record.Read<Settings>() == Settings.Default), "Fragmented controls");
+        Verify(records.Count == 4 && records[0].Read<Settings>() == Settings.Default && records[1].Read<Proto.Empty>().Equals(new Proto.Empty()) &&
+            records[2].Read<Input>() == scroll && records[3].Read<Input>() == release && !decoder.HasPartialRecord, "Fragmented controls");
     }
     try
     {
@@ -105,7 +135,7 @@ static void Vectors()
         var partial = new Frame(new(2, i), 0, false, new byte[Wire.MaxFrame]);
         Fragments.Send(partial, Wire.MaxDatagram, true, bytes => { test.Receive(bytes, 100 + i, true); return false; });
     }
-    Verify(Wire.ReadRecovery(vectors[3]).Payload.AsSpan().SequenceEqual(fixtureFrame.Payload), "Recovery decoding");
+    Verify(Wire.ReadRecovery(vectors[6]).Payload.AsSpan().SequenceEqual(fixtureFrame.Payload), "Recovery decoding");
     Console.WriteLine("PASS protocol vectors, split control records, XOR, expiry and sequence wrap");
 }
 
@@ -165,7 +195,7 @@ static async Task Loopback(IPAddress address, bool load)
         catch (IOException error) when (error.Message.Contains("指纹")) { }
         await using var viewer = await QuicLink.Connect(endpoint, probe, token);
         QuicLink host;
-        QuicStream hostControl;
+        IControlChannel hostControl;
         while (true)
         {
             host = await accepted.Reader.ReadAsync(token);
@@ -176,21 +206,24 @@ static async Task Loopback(IPAddress address, bool load)
         Verify(host.DatagramLimit >= Wire.MinVideoDatagram && viewer.DatagramLimit >= Wire.MinVideoDatagram,
             "DATAGRAM capacity is initialized by handshake completion");
         var viewerControl = await viewer.Control(token);
-        viewerControl.Send(Message.Hello, new Hello([Wire.H264], Settings.Default, [Wire.Xor]));
-        Verify((await hostControl.Records.ReadAsync(token)).Read<Hello>().Codecs.Single() == Wire.H264, "Control preface and hello");
-        hostControl.Send(Message.Welcome, new Welcome(Wire.H264, DesktopState.Available, [Wire.Xor]));
-        Verify((await viewerControl.Records.ReadAsync(token)).Read<Welcome>().Codec == Wire.H264, "Control reply");
-        viewerControl.Send(Message.Authenticate, new Authentication("12345678"));
-        Verify((await hostControl.Records.ReadAsync(token)).Read<Authentication>().Code == "12345678", "Authentication control");
-        hostControl.Send(Message.AuthResult, new Reply(Result.Accepted, Settings.Default));
-        Verify((await viewerControl.Records.ReadAsync(token)).Read<Reply>().Result == Result.Accepted, "Auth result control");
+        viewerControl.Send(Message.Hello, new Proto.Hello
+        {
+            Codecs = { Wire.H264 }, Settings = ControlPayload.EncodeSettings(Settings.Default), Features = { Wire.Xor }
+        });
+        Verify((await hostControl.Records.ReadAsync(token)).Read<Proto.Hello>().Codecs.Single() == Wire.H264, "Control preface and hello");
+        hostControl.Send(Message.Welcome, new Proto.Welcome { Codec = Wire.H264, Desktop = DesktopState.Available, Features = { Wire.Xor } });
+        Verify((await viewerControl.Records.ReadAsync(token)).Read<Proto.Welcome>().Codec == Wire.H264, "Control reply");
+        viewerControl.Send(Message.Authenticate, new Proto.Authentication { Code = "12345678" });
+        Verify((await hostControl.Records.ReadAsync(token)).Read<Proto.Authentication>().Code == "12345678", "Authentication control");
+        hostControl.Send(Message.AuthResult, new Proto.Reply { Result = Result.Accepted, Settings = ControlPayload.EncodeSettings(Settings.Default) });
+        Verify((await viewerControl.Records.ReadAsync(token)).Read<Proto.Reply>().Result == Result.Accepted, "Auth result control");
         var frame = new Frame(new(1, 0), 0, true, new byte[180_000]);
         Random.Shared.NextBytes(frame.Payload);
         host.SendRecovery(frame);
-        Verify(host.SendDatagram(Wire.Packet(new AudioPacket(9, 30_000, [0xfc, 0xff, 0xfe]))), "Send audio DATAGRAM");
-        Verify(viewer.SendDatagram(Wire.Packet(new Pointer(3, 4, 5))), "Send pointer DATAGRAM");
-        Verify(Wire.ReadAudio(await viewer.Audio.ReadAsync(token)).Sequence == 9, "Receive audio during recovery");
-        Verify(Wire.ReadPointer(await host.Pointer.ReadAsync(token)) == new Pointer(3, 4, 5), "Receive input during recovery");
+        Verify(host.SendAudio(new AudioPacket(9, 30_000, [0xfc, 0xff, 0xfe])), "Send audio DATAGRAM");
+        Verify(viewer.SendPointer(new Pointer(3, 4, 5)), "Send pointer DATAGRAM");
+        Verify((await viewer.Audio.ReadAsync(token)).Sequence == 9, "Receive audio during recovery");
+        Verify((await host.Pointer.ReadAsync(token)) == new Pointer(3, 4, 5), "Receive input during recovery");
         Verify((await viewer.Recoveries.ReadAsync(token)).Payload.AsSpan().SequenceEqual(frame.Payload), "180 KB unidirectional recovery stream");
         viewerControl.Send(Message.KeyframeAck, frame.Ref);
         Verify((await hostControl.Records.ReadAsync(token)).Read<FrameRef>() == frame.Ref, "Recovery ACK");
@@ -224,7 +257,7 @@ static async Task Load(QuicLink host, QuicLink viewer, CancellationToken token)
     {
         var due = start + sequence * 1_000_000UL / 60;
         while (Wire.Now < due) await Task.Delay(1, token);
-        Fragments.Send(new Frame(new(2, sequence), Wire.Now, false, image), host.DatagramLimit, true, host.SendDatagram);
+        host.SendVideo(new Frame(new(2, sequence), Wire.Now, false, image), true);
     }
     await Task.Delay(110, token);
     reading.Cancel();
@@ -329,10 +362,10 @@ static async Task Present(HostServer host, Endpoint endpoint, DevicePin pin, nin
     var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     void OnHostChanged() { if (!host.Connected) disconnected.TrySetResult(); }
     var temporary = host.TemporaryCode;
-    var session = await ViewerSession.Open(endpoint, pin, temporary, Settings.Default, handle, () => { }, timeout.Token);
+    var session = await ViewerSession.Open(async token => await QuicLink.Connect(endpoint, pin, token), temporary, Settings.Default, handle, () => { }, timeout.Token);
     session.Mute(true);
     var shown = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-    var changed = new TaskCompletionSource<Reply>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var changed = new TaskCompletionSource<Proto.Reply>(TaskCreationOptions.RunContinuationsAsynchronously);
     var generation = new TaskCompletionSource<uint>(TaskCreationOptions.RunContinuationsAsynchronously);
     session.Configured += config =>
     {
@@ -353,7 +386,7 @@ static async Task Present(HostServer host, Endpoint endpoint, DevicePin pin, nin
         session.Input(new Input(InputKind.ReleaseAll));
         session.Change(new Settings(5_000_000, 30));
         var reply = await changed.Task.WaitAsync(timeout.Token);
-        Verify(reply.Result == Result.Accepted && reply.Settings == new Settings(5_000_000, 30), "Apply live stream settings");
+        Verify(reply.Result == Result.Accepted && ControlPayload.DecodeSettings(reply.Settings) == new Settings(5_000_000, 30), "Apply live stream settings");
         Verify(await generation.Task.WaitAsync(timeout.Token) == 2, "New video generation");
     }
     finally
@@ -375,7 +408,7 @@ static async Task CheckViewer(Endpoint endpoint, string code)
     using var canvas = new CheckWindow();
     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
     var handle = await canvas.Ready.WaitAsync(timeout.Token);
-    var viewer = await ViewerSession.Open(endpoint, pin, code, Settings.Default, handle, () => { }, timeout.Token);
+    var viewer = await ViewerSession.Open(async token => await QuicLink.Connect(endpoint, pin, token), code, Settings.Default, handle, () => { }, timeout.Token);
     viewer.Mute(true);
     var presented = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
     var pong = new TaskCompletionSource<double>(TaskCreationOptions.RunContinuationsAsynchronously);

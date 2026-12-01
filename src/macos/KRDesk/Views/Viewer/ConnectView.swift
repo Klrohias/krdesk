@@ -2,6 +2,8 @@ import SwiftUI
 
 struct ConnectView: View {
     @Bindable var client: ClientController
+    @Binding var focusConnectionCode: Bool
+    @FocusState private var codeFocused: Bool
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -18,6 +20,7 @@ struct ConnectView: View {
                 }
                 field("访问验证码") {
                     SecureField("访问验证码", text: $client.code, prompt: Text("输入对方提供的验证码"))
+                        .focused($codeFocused)
                         .onSubmit(connect)
                 }
                 if client.remembered {
@@ -50,6 +53,11 @@ struct ConnectView: View {
                 }
             }
             .controlSize(.large)
+        }
+        .onChange(of: focusConnectionCode, initial: true) { _, shouldFocus in
+            guard shouldFocus else { return }
+            codeFocused = true
+            focusConnectionCode = false
         }
     }
 

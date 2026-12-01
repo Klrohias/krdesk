@@ -1,4 +1,5 @@
 import Foundation
+import SwiftProtobuf
 
 public enum Wire {
     public static let alpn = "krdesk/1"
@@ -12,18 +13,20 @@ public enum Wire {
         case badLength, badMessage, badFragment, unsupported, invalidSettings
     }
 
-    public enum Message: UInt8, Sendable {
-        case hello = 1, welcome, authenticate, authResult, settings, settingsResult
-        case videoConfig, keyframeRequest, keyframeAck, input, status, ping, pong, close
-    }
+    public typealias Message = KRControl_ControlType
 
-    public enum Codec: String, Codable, Sendable, CaseIterable { case h264, hevc }
-    public enum Desktop: String, Codable, Sendable { case available, unavailable }
-    public enum Result: String, Codable, Sendable {
-        case accepted, invalidCode, throttled, busy, unavailable, unsupported, invalidSettings
-    }
+    public typealias Codec = KRControl_Codec
+    public typealias Desktop = KRControl_Desktop
+    public typealias Result = KRControl_Result
+    public typealias Hello = KRControl_Hello
+    public typealias Welcome = KRControl_Welcome
+    public typealias Authentication = KRControl_Authentication
+    public typealias Reply = KRControl_Reply
+    public typealias Status = KRControl_Status
+    public typealias Clock = KRControl_Clock
+    public typealias Empty = KRControl_Empty
 
-    public struct Settings: Codable, Equatable, Sendable {
+    public struct Settings: Equatable, Sendable {
         public var bitrate: UInt32
         public var fps: UInt16
 
@@ -38,45 +41,7 @@ public enum Wire {
         }
     }
 
-    public struct Hello: Codable, Sendable {
-        public let codecs: [Codec]
-        public let settings: Settings
-        public let features: [String]
-
-        public init(codecs: [Codec], settings: Settings, features: [String]) {
-            self.codecs = codecs
-            self.settings = settings
-            self.features = features
-        }
-    }
-
-    public struct Welcome: Codable, Sendable {
-        public let codec: Codec
-        public let desktop: Desktop
-        public let features: [String]
-
-        public init(codec: Codec, desktop: Desktop, features: [String]) {
-            self.codec = codec
-            self.desktop = desktop
-            self.features = features
-        }
-    }
-
-    public struct Authentication: Codable, Sendable {
-        public let code: String
-        public init(code: String) { self.code = code }
-    }
-
-    public struct Reply: Codable, Sendable {
-        public let result: Result
-        public let settings: Settings?
-        public init(_ result: Result, settings: Settings? = nil) {
-            self.result = result
-            self.settings = settings
-        }
-    }
-
-    public struct VideoConfig: Codable, Equatable, Sendable {
+    public struct VideoConfig: Equatable, Sendable {
         public let generation: UInt32
         public let codec: Codec
         public let width: UInt16
@@ -92,7 +57,7 @@ public enum Wire {
         }
     }
 
-    public struct FrameRef: Codable, Equatable, Sendable {
+    public struct FrameRef: Equatable, Sendable {
         public let generation: UInt32
         public let sequence: UInt32
         public init(generation: UInt32, sequence: UInt32) {
@@ -101,21 +66,9 @@ public enum Wire {
         }
     }
 
-    public struct Status: Codable, Sendable {
-        public let desktop: Desktop
-        public init(_ desktop: Desktop) { self.desktop = desktop }
-    }
+    public enum InputKind: String, Sendable { case key, button, scroll, releaseAll }
 
-    public struct Clock: Codable, Sendable {
-        public let sequence: UInt32
-        public init(_ sequence: UInt32) { self.sequence = sequence }
-    }
-
-    public struct Empty: Codable, Sendable { public init() {} }
-
-    public enum InputKind: String, Codable, Sendable { case key, button, scroll, releaseAll }
-
-    public struct Input: Codable, Sendable {
+    public struct Input: Sendable {
         public let kind: InputKind
         public let key: UInt16?
         public let down: Bool?
@@ -138,48 +91,20 @@ public enum Wire {
         }
     }
 
-    public struct Pointer: Codable, Sendable {
-        public let sequence: UInt32
-        public let x: UInt16
-        public let y: UInt16
-
-        public init(sequence: UInt32, x: UInt16, y: UInt16) {
-            self.sequence = sequence
-            self.x = x
-            self.y = y
-        }
-
-        public var datagram: Data {
-            var data = Data([4])
-            data.appendInteger(sequence)
-            data.appendInteger(x)
-            data.appendInteger(y)
-            return data
-        }
-
-        public init(datagram: Data) throws {
-            let bytes = Bytes(datagram)
-            guard bytes.count == 9, bytes.byte(at: 0) == 4 else { throw Error.badLength }
-            sequence = bytes.integer(at: 1)
-            x = bytes.integer(at: 5)
-            y = bytes.integer(at: 7)
-        }
-    }
-
     public struct Control: Sendable {
         public let type: Message
         public let body: Data
-        public func decode<T: Decodable>(_ type: T.Type) throws -> T {
-            try JSONDecoder().decode(type, from: body)
+        public func decode<T: ControlPayload>(_ type: T.Type) throws -> T {
+            guard T.controlTypes.contains(self.type) else { throw Error.badMessage }
+            return try T(protobuf: T.Protobuf(serializedBytes: body))
         }
     }
 
-    public static func control<T: Encodable>(_ type: Message, _ payload: T) throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let body = try encoder.encode(payload)
+    public static func control<T: ControlPayload>(_ type: Message, _ payload: T) throws -> Data {
+        guard T.controlTypes.contains(type) else { throw Error.badMessage }
+        let body = try payload.protobuf().serializedData()
         guard body.count <= maximumControlBytes else { throw Error.badLength }
-        var result = Data([type.rawValue])
+        var result = Data([UInt8(type.rawValue)])
         result.appendInteger(UInt32(body.count))
         result.append(body)
         return result
@@ -196,9 +121,11 @@ public enum Wire {
             var offset = 0
             let bytes = Bytes(buffer)
             while bytes.count - offset >= 5 {
-                guard let type = Message(rawValue: bytes.byte(at: offset)) else { throw Error.badMessage }
+                guard let type = Message(rawValue: Int(bytes.byte(at: offset))),
+                      type != .unspecified else { throw Error.badMessage }
+                if case .UNRECOGNIZED = type { throw Error.badMessage }
                 let length: UInt32 = bytes.integer(at: offset + 1)
-                guard (2...UInt32(maximumControlBytes)).contains(length) else { throw Error.badLength }
+                guard length <= UInt32(maximumControlBytes) else { throw Error.badLength }
                 let end = offset + 5 + Int(length)
                 guard end <= bytes.count else { break }
                 records.append(Control(type: type, body: bytes.slice(offset + 5..<end)))

@@ -15,11 +15,11 @@ internal static class Fragments
         for (int index = 0; index < count;)
         {
             var end = Math.Min(index + Group, count);
-            var parity = fec ? Header(frame, 2, shard, index / Group, shard) : null;
+            var parity = fec ? Header(frame, DatagramKind.VideoParity, shard, index / Group, shard) : null;
             for (; index < end; index++)
             {
                 var payload = frame.Payload.AsSpan(index * shard, Math.Min(shard, frame.Payload.Length - index * shard));
-                var bytes = Header(frame, 1, shard, index, payload.Length);
+                var bytes = Header(frame, DatagramKind.Video, shard, index, payload.Length);
                 payload.CopyTo(bytes.AsSpan(Wire.VideoHeader));
                 if (parity is not null) Xor(payload, parity.AsSpan(Wire.VideoHeader));
                 if (!send(bytes)) return false;
@@ -29,10 +29,10 @@ internal static class Fragments
         return true;
     }
 
-    private static byte[] Header(Frame frame, byte kind, int shard, int index, int payload)
+    private static byte[] Header(Frame frame, DatagramKind kind, int shard, int index, int payload)
     {
         var bytes = new byte[Wire.VideoHeader + payload];
-        bytes[0] = kind;
+        bytes[0] = (byte)kind;
         bytes[1] = frame.Keyframe ? (byte)1 : (byte)0;
         Wire.WriteFrameHeader(bytes.AsSpan(2), frame);
         BinaryPrimitives.WriteUInt16BigEndian(bytes.AsSpan(22), (ushort)shard);
@@ -124,7 +124,7 @@ internal static class Fragments
 
         internal Frame? Receive(ReadOnlySpan<byte> bytes, ulong now, bool fec)
         {
-            if (bytes.Length is <= Wire.VideoHeader or > Wire.MaxDatagram || bytes[0] is not (1 or 2) || bytes[1] > 1)
+            if (bytes.Length is <= Wire.VideoHeader or > Wire.MaxDatagram || (DatagramKind)bytes[0] is not (DatagramKind.Video or DatagramKind.VideoParity) || bytes[1] > 1)
                 return null;
             var reference = Wire.ReadRef(bytes[2..]);
             var sequence = reference.Sequence;
@@ -134,7 +134,7 @@ internal static class Fragments
             var index = BinaryPrimitives.ReadUInt16BigEndian(bytes[24..]);
             if (length is < 1 or > Wire.MaxFrame || shard is < Wire.MinVideoShard or > Wire.MaxDatagram - Wire.VideoHeader) return null;
             var header = new HeaderInfo(reference, BinaryPrimitives.ReadUInt64BigEndian(bytes[10..]), bytes[1] == 1, length, shard);
-            var isParity = bytes[0] == 2;
+            var isParity = bytes[0] == (byte)DatagramKind.VideoParity;
             if (isParity && (!fec || index >= header.Groups) || !isParity && index >= header.Count) return null;
             if (bytes.Length - Wire.VideoHeader != (isParity ? shard : header.Size(index))) return null;
             foreach (var pair in frames)

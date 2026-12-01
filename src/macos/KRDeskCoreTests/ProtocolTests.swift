@@ -5,15 +5,65 @@ import XCTest
 final class ProtocolTests: XCTestCase {
     func testControlFramingAndVector() throws {
         let first = try Wire.control(.settings, Wire.Settings.initial)
-        XCTAssertEqual(hex(first), "050000001c7b2262697472617465223a383030303030302c22667073223a36307d")
-        let second = try Wire.control(.ping, Wire.Clock(7))
+        let empty = try Wire.control(.keyframeRequest, Wire.Empty())
+        let pointer = Wire.Pointer(sequence: 4, x: 32_768, y: 65_535)
+        let scroll = try Wire.control(.input, Wire.Input(.scroll, pointer: pointer, dx: -3, dy: 8))
+        let release = try Wire.control(.input, Wire.Input(.key, key: 4, down: false))
+        XCTAssertEqual(hex(first), "05000000070880a4e803103c")
+        XCTAssertEqual(hex(empty), "0800000000")
+        XCTAssertEqual(hex(scroll), "0a000000121a100a0a08041080800218ffff0310051810")
+        XCTAssertEqual(hex(release), "0a000000060a0408041000")
+        let bytes = first + empty + scroll + release
+        for split in 0...bytes.count {
+            var parser = Wire.ControlReader()
+            let received = try parser.receive(bytes.prefix(split)) + parser.receive(bytes.dropFirst(split))
+            XCTAssertEqual(received.map(\.type), [.settings, .keyframeRequest, .input, .input])
+            guard received.count == 4 else { continue }
+            XCTAssertEqual(try received[0].decode(Wire.Settings.self), .initial)
+            _ = try received[1].decode(Wire.Empty.self)
+            XCTAssertEqual(try received[2].decode(Wire.Input.self).dx, -3)
+            XCTAssertEqual(try received[3].decode(Wire.Input.self).down, false)
+            XCTAssertFalse(parser.hasPartialRecord)
+        }
+    }
+
+    func testHandshakeVectors() throws {
+        let records = [
+            try Wire.control(.hello, Wire.Hello(codecs: [.h264, .hevc], settings: .initial, features: ["xor8"])),
+            try Wire.control(.welcome, Wire.Welcome(codec: .h264, desktop: .available, features: ["xor8"])),
+            try Wire.control(.authenticate, Wire.Authentication(code: "00112233")),
+            try Wire.control(.authResult, Wire.Reply(.accepted, settings: .initial)),
+            try Wire.control(.authResult, Wire.Reply(.invalidCode)),
+        ]
+        XCTAssertEqual(records.map(hex), [
+            "01000000130a02010212070880a4e803103c1a04786f7238",
+            "020000000a080110011a04786f7238",
+            "030000000a0a083030313132323333",
+            "040000000b080112070880a4e803103c",
+            "04000000020802",
+        ])
         var parser = Wire.ControlReader()
-        XCTAssertTrue(try parser.receive(first.prefix(3)).isEmpty)
-        let received = try parser.receive(first.dropFirst(3) + second)
-        XCTAssertEqual(received.map(\.type), [.settings, .ping])
-        XCTAssertEqual(try received[0].decode(Wire.Settings.self), .initial)
-        XCTAssertEqual(try received[1].decode(Wire.Clock.self).sequence, 7)
-        XCTAssertFalse(parser.hasPartialRecord)
+        let messages = try parser.receive(records.reduce(into: Data()) { $0.append($1) })
+        XCTAssertEqual(messages.map(\.type), [.hello, .welcome, .authenticate, .authResult, .authResult])
+        guard messages.count == 5 else { return }
+        XCTAssertEqual(try messages[0].decode(Wire.Hello.self).requestedSettings(), .initial)
+        XCTAssertEqual(try messages[1].decode(Wire.Welcome.self).desktop, .available)
+        XCTAssertEqual(try messages[2].decode(Wire.Authentication.self).code, "00112233")
+        XCTAssertEqual(try messages[3].decode(Wire.Reply.self).appliedSettings(), .initial)
+        let rejection = try messages[4].decode(Wire.Reply.self)
+        XCTAssertEqual(rejection.result, .invalidCode)
+        XCTAssertFalse(rejection.hasSettings)
+    }
+
+    func testRejectsMalformedControlPayloads() throws {
+        var parser = Wire.ControlReader()
+        let missingResult = try XCTUnwrap(parser.receive(Data([4, 0, 0, 0, 0])).first)
+        XCTAssertThrowsError(try missingResult.decode(Wire.Reply.self))
+        let missingKeyState = try XCTUnwrap(parser.receive(Data([10, 0, 0, 0, 2, 0x0a, 0])).first)
+        XCTAssertThrowsError(try missingKeyState.decode(Wire.Input.self))
+        let invalidClose = try XCTUnwrap(parser.receive(Data([14, 0, 0, 0, 1, 0xff])).first)
+        XCTAssertThrowsError(try invalidClose.decode(Wire.Empty.self))
+        XCTAssertThrowsError(try parser.receive(Data([255, 0, 0, 0, 0])))
     }
 
     func testRejectsOversizedControlAndInvalidFragment() throws {

@@ -21,4 +21,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "krdesk-android"
-include(":app")
+include(":app", ":protocol")
