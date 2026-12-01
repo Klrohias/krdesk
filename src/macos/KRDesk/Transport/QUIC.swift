@@ -170,6 +170,12 @@ final class QUICLink: SessionConnection, @unchecked Sendable {
         return "unknown"
     }
 
+    // Read on the connection queue after the control stream becomes ready.
+    var controlStreamID: UInt64? {
+        let metadata = stream?.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata
+        return metadata?.streamIdentifier
+    }
+
     init(serverGroup: NWConnectionGroup) {
         server = true
         group = serverGroup
@@ -185,6 +191,8 @@ final class QUICLink: SessionConnection, @unchecked Sendable {
         let validation = PinCheck()
         check = validation
         let options = parameters()
+        // Let the group start in DATAGRAM mode so it does not reserve the first bidirectional stream.
+        options.isDatagram = true
         sec_protocol_options_set_verify_block(options.securityProtocolOptions, { _, wrappedTrust, complete in
             let valid = DevicePin(trust: sec_trust_copy_ref(wrappedTrust).takeRetainedValue()) == pin
             validation.failed = !valid
@@ -199,6 +207,12 @@ final class QUICLink: SessionConnection, @unchecked Sendable {
             guard !stopped else { return }
             group.newConnectionHandler = { [weak self] newStream in self?.incoming(newStream) }
             group.stateUpdateHandler = { [weak self] state in self?.groupState(state) }
+            if !server {
+                // The viewer's initial DATAGRAM flow belongs to the group.
+                group.setReceiveHandler(maximumMessageSize: Wire.maximumDatagramBytes, rejectOversizedMessages: true) {
+                    [weak self] _, bytes, _ in self?.deliverDatagram(bytes)
+                }
+            }
             group.start(queue: queue)
             queue.asyncAfter(deadline: .now() + .seconds(10)) { [weak self] in
                 guard let self, self.readyComponents < 2 else { return }
@@ -311,8 +325,11 @@ final class QUICLink: SessionConnection, @unchecked Sendable {
         case .ready:
             guard datagrams == nil else { return }
             if !server {
-                guard let connection = NWConnection(from: group) else { finish(QUICError.channel); return }
-                startControl(connection)
+                let options = NWProtocolQUIC.Options()
+                options.direction = .bidirectional
+                options.isDatagram = false
+                guard let control = group.extract(using: options) else { finish(QUICError.channel); return }
+                startControl(control)
             }
             let options = NWProtocolQUIC.Options()
             options.isDatagram = true
@@ -330,7 +347,7 @@ final class QUICLink: SessionConnection, @unchecked Sendable {
                         self.datagramLimit = min(Wire.maximumDatagramBytes, size)
                     }
                     self.componentReady()
-                    self.receiveDatagram(connection)
+                    if self.server { self.receiveDatagram(connection) }
                 case .failed(let error): self.finish(error)
                 default: break
                 }
@@ -407,6 +424,7 @@ final class QUICLink: SessionConnection, @unchecked Sendable {
             self.trace("control \(state)")
             switch state {
             case .ready:
+                self.trace("control ready stream=\(String(describing: self.controlStreamID))")
                 self.componentReady()
                 self.receiveControl(connection)
             case .failed(let error):
@@ -442,12 +460,15 @@ final class QUICLink: SessionConnection, @unchecked Sendable {
         connection.receiveMessage { [weak self, weak connection] bytes, _, _, error in
             guard let self, let connection, self.receiving else { return }
             if let error { self.finish(error); return }
-            if let bytes, (1...Wire.maximumDatagramBytes).contains(bytes.count) {
-                self.lastReceive = uptimeMicroseconds()
-                self.routeDatagram(bytes, arrival: self.lastReceive)
-            }
+            self.deliverDatagram(bytes)
             self.receiveDatagram(connection)
         }
+    }
+
+    private func deliverDatagram(_ bytes: Data?) {
+        guard receiving, let bytes, (1...Wire.maximumDatagramBytes).contains(bytes.count) else { return }
+        lastReceive = uptimeMicroseconds()
+        routeDatagram(bytes, arrival: lastReceive)
     }
 
     private func routeDatagram(_ bytes: Data, arrival: UInt64) {

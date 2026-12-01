@@ -61,8 +61,12 @@ struct TransportProbe {
         print("Verified certificate fingerprint discovery without establishing a control session.")
         let link = try QUICLink(host: "127.0.0.1", port: port, pin: discovered)
         link.ready = { [weak link] in
-            link?.send(.ping, Wire.Clock(17))
-            link?.sendPointer(.init(sequence: 1, x: 8, y: 9))
+            guard let link, link.controlStreamID == 0 else {
+                receiver.fail(QUICError.channel)
+                return
+            }
+            link.send(.ping, Wire.Clock(17))
+            link.sendPointer(.init(sequence: 1, x: 8, y: 9))
         }
         link.closed = { if let error = $0 { receiver.fail(error) } }
         link.control = { record in
@@ -84,7 +88,7 @@ struct TransportProbe {
             print("Received: \(receiver.snapshot())")
             throw QUICError.timeout
         }
-        print("Verified QUIC TLS pin, control stream, bidirectional DATAGRAM and 180 KB recovery stream.")
+        print("Verified QUIC TLS pin, control stream 0, bidirectional DATAGRAM and 180 KB recovery stream.")
         if load {
             try runLoad(receiver: receiver, viewer: link)
         }
