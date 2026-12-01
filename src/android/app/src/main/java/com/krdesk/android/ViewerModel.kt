@@ -44,7 +44,13 @@ internal class ViewerModel(context: Context, private val scope: CoroutineScope) 
         private set
     var muted by mutableStateOf(false)
         private set
+    var inputMode by mutableStateOf(
+        InputMode.entries.firstOrNull { it.name == preferences.getString("inputMode", null) } ?: InputMode.TOUCH,
+    )
+        private set
     var hasAudioError by mutableStateOf(false)
+        private set
+    var devices by mutableStateOf(DeviceHistory.read(preferences.all))
         private set
     private var trustRevision by mutableIntStateOf(0)
     val remembered: Boolean
@@ -96,6 +102,24 @@ internal class ViewerModel(context: Context, private val scope: CoroutineScope) 
         error = ""
     }
 
+    fun selectDevice(device: Endpoint) {
+        if (active || discovering || pendingTrust != null) return
+        host = device.host
+        port = device.port.toString()
+        code = ""
+        error = ""
+    }
+
+    fun deleteDevice(device: Endpoint) {
+        val savedEndpoint = Endpoint.parse(preferences.getString("host", "").orEmpty(),
+            preferences.getString("port", "").orEmpty())
+        val edit = preferences.edit().remove(DeviceHistory.key(device)).remove(device.key)
+        if (savedEndpoint?.key == device.key) edit.remove("host").remove("port")
+        edit.apply()
+        devices = DeviceHistory.read(preferences.all)
+        trustRevision++
+    }
+
     fun attach(surface: Surface) {
         val requested = request ?: return
         val pin = requested.fingerprint ?: return
@@ -108,6 +132,14 @@ internal class ViewerModel(context: Context, private val scope: CoroutineScope) 
                         preferences.edit().putString(requested.endpoint.key, pin)
                             .putString("host", requested.endpoint.host).putString("port", requested.endpoint.port.toString()).apply()
                         trustRevision++
+                    }
+                }
+            },
+            connected = {
+                scope.launch {
+                    if (revision == current) {
+                        preferences.edit().putLong(DeviceHistory.key(requested.endpoint), System.currentTimeMillis()).apply()
+                        devices = DeviceHistory.read(preferences.all)
                     }
                 }
             },
@@ -147,6 +179,12 @@ internal class ViewerModel(context: Context, private val scope: CoroutineScope) 
 
     fun applyQuality() { session?.send(Control(5, quality.json())) }
     fun toggleMute() { muted = !muted; session?.muted = muted }
+    fun chooseInputMode(mode: InputMode) {
+        if (inputMode == mode) return
+        releaseInput()
+        inputMode = mode
+        preferences.edit().putString("inputMode", mode.name).apply()
+    }
 
     fun point(x: Float, y: Float): RemotePointer =
         RemotePointer(sequence++, (x.coerceIn(0f, 1f) * 65535).toInt(), (y.coerceIn(0f, 1f) * 65535).toInt())
@@ -184,13 +222,7 @@ internal class ViewerModel(context: Context, private val scope: CoroutineScope) 
         active = true
     }
 
-    private fun endpoint(): Endpoint? {
-        val address = host.trim().removeSurrounding("[", "]")
-        val number = port.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
-        return address.takeIf { it.isNotEmpty() && it.length <= 253 && it.none { char ->
-            char.isWhitespace() || char in "/?#@" || char.isISOControl()
-        } }?.let { Endpoint(it, number) }
-    }
+    private fun endpoint(): Endpoint? = Endpoint.parse(host, port)
 
     private fun savedPin(endpoint: Endpoint): String? = preferences.getString(endpoint.key, null)
     private fun report(message: String) { error = message }

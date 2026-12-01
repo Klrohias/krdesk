@@ -32,6 +32,15 @@ If **远程协助** shows **等待 macOS 授权** while both System Settings swi
 
 Open `src/android` in Android Studio with JDK 17+ and Android SDK 36 installed. Run `./gradlew :app:assembleDebug :app:testDebugUnitTest` from that directory. The APK is written to `app/build/outputs/apk/debug/app-debug.apk` and runs on Android 14 or later.
 
-The Kotlin and Miuix Compose app acts as the viewer. Connect to an enabled macOS host using its address, UDP port and access code. Compare the SHA-256 fingerprint on first connection. The remote view supports tap, double tap, long press for right click, drag, a physical keyboard and a US-layout on-screen typing panel. Set bitrate and frame rate before connecting or from the remote toolbar.
+The Kotlin and Miuix Compose app acts as the viewer. Connect to an enabled macOS host using its address, UDP port and access code. Compare the SHA-256 fingerprint on first connection.
+
+- **设备列表** shows devices after a successful connection, with the most recently connected at the top. Tap a device to fill its address and port in **远程协助**. Deleting it also removes its trusted fingerprint.
+- **远程协助** contains the connection form and stream quality settings. **我的** is reserved for future use.
+
+Tap the floating button in the full-screen viewer to open the side menu. Drag the button to reposition it or move it to the opposite edge. The menu holds input mode, keyboard, stream quality, audio and disconnect controls.
+
+- **触控** maps taps and drags to the desktop under your finger. Long-press for a right click.
+- **鼠标** uses the screen as a trackpad. Slide to move the cursor, tap to click, and hold before sliding to drag.
+- Both modes support double tap, two-finger scrolling and two-finger tap for right click. A physical mouse and keyboard also work in the viewer. The on-screen typing panel sends US-layout keys.
 
 The wire protocol and fixtures live in [docs/protocol](docs/protocol/krdesk-1.md). The Windows implementation will live in `src/windows/`.

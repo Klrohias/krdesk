@@ -27,6 +27,7 @@ internal class Session(
     private val initial: Quality,
     private val surface: Surface,
     private val verified: () -> Unit,
+    private val connected: () -> Unit,
     private val status: (String) -> Unit,
     private val resolution: (Int, Int) -> Unit,
     private val audioError: () -> Unit,
@@ -130,6 +131,7 @@ internal class Session(
                             check(result == "accepted") { resultText(result) }
                             check(welcomed)
                             authenticated = true
+                            connected()
                             status("已连接，等待画面")
                         }
                         6 -> {
