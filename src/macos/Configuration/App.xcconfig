@@ -1,0 +1,8 @@
+PRODUCT_NAME = krdesk
+PRODUCT_BUNDLE_IDENTIFIER = com.krdesk.desktop
+CODE_SIGN_STYLE = Manual
+CODE_SIGN_IDENTITY = -
+GENERATE_INFOPLIST_FILE = NO
+INFOPLIST_FILE = Configuration/Info.plist
+SWIFT_INCLUDE_PATHS = $(inherited) "$(SRCROOT)/Configuration/COpus" "$(SRCROOT)/.build/opus/include"
+OTHER_LDFLAGS = $(inherited) "$(SRCROOT)/.build/opus/lib/libopus.a"

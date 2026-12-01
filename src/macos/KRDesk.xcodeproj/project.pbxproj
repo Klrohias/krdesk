@@ -1,0 +1,407 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		B10000000000000000000001 /* libKRDeskCore.a in Frameworks */ = {isa = PBXBuildFile; fileRef = B10000000000000000000021 /* libKRDeskCore.a */; };
+		B10000000000000000000030 /* libKRDeskCore.a in Frameworks */ = {isa = PBXBuildFile; fileRef = B10000000000000000000021 /* libKRDeskCore.a */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		B7DD094230BEA8B20083C7B2 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = B10000000000000000000008 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = B10000000000000000000023;
+			remoteInfo = KRDeskCore;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		B10000000000000000000002 /* krdesk.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = krdesk.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		B10000000000000000000015 /* App.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = App.xcconfig; sourceTree = "<group>"; };
+		B10000000000000000000021 /* libKRDeskCore.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; path = libKRDeskCore.a; sourceTree = BUILT_PRODUCTS_DIR; };
+		B10000000000000000000031 /* KRDeskCoreTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = KRDeskCoreTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		B10000000000000000000039 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		B10000000000000000000003 /* KRDesk */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = KRDesk;
+			sourceTree = "<group>";
+		};
+		B10000000000000000000022 /* KRDeskCore */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = KRDeskCore;
+			sourceTree = "<group>";
+		};
+		B10000000000000000000032 /* KRDeskCoreTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = KRDeskCoreTests;
+			sourceTree = "<group>";
+		};
+		B1000000000000000000003A /* Scripts */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Scripts;
+			sourceTree = "<group>";
+		};
+		B1000000000000000000003B /* COpus */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = COpus;
+			sourceTree = "<group>";
+		};
+		B1000000000000000000003D /* Checks */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Checks;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		B10000000000000000000004 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B10000000000000000000001 /* libKRDeskCore.a in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B10000000000000000000033 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B10000000000000000000030 /* libKRDeskCore.a in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		B10000000000000000000005 = {
+			isa = PBXGroup;
+			children = (
+				B10000000000000000000003 /* KRDesk */,
+				B10000000000000000000022 /* KRDeskCore */,
+				B10000000000000000000032 /* KRDeskCoreTests */,
+				B7DD091330BEA7FE0083C7B2 /* Configuration */,
+				B1000000000000000000003A /* Scripts */,
+				B1000000000000000000003D /* Checks */,
+				B10000000000000000000006 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		B10000000000000000000006 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				B10000000000000000000002 /* krdesk.app */,
+				B10000000000000000000021 /* libKRDeskCore.a */,
+				B10000000000000000000031 /* KRDeskCoreTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		B7DD091330BEA7FE0083C7B2 /* Configuration */ = {
+			isa = PBXGroup;
+			children = (
+				B10000000000000000000015 /* App.xcconfig */,
+				B10000000000000000000039 /* Info.plist */,
+				B1000000000000000000003B /* COpus */,
+			);
+			path = Configuration;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		B10000000000000000000007 /* krdesk */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B10000000000000000000014 /* Build configuration list for PBXNativeTarget "krdesk" */;
+			buildPhases = (
+				B1000000000000000000000B /* Prepare Opus */,
+				B1000000000000000000000C /* Sources */,
+				B10000000000000000000004 /* Frameworks */,
+				B1000000000000000000000D /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				B10000000000000000000027 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				B10000000000000000000003 /* KRDesk */,
+			);
+			name = krdesk;
+			productName = krdesk;
+			productReference = B10000000000000000000002 /* krdesk.app */;
+			productType = "com.apple.product-type.application";
+		};
+		B10000000000000000000023 /* KRDeskCore */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B10000000000000000000026 /* Build configuration list for PBXNativeTarget "KRDeskCore" */;
+			buildPhases = (
+				B10000000000000000000024 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				B10000000000000000000022 /* KRDeskCore */,
+			);
+			name = KRDeskCore;
+			productName = KRDeskCore;
+			productReference = B10000000000000000000021 /* libKRDeskCore.a */;
+			productType = "com.apple.product-type.library.static";
+		};
+		B10000000000000000000034 /* KRDeskCoreTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B10000000000000000000035 /* Build configuration list for PBXNativeTarget "KRDeskCoreTests" */;
+			buildPhases = (
+				B10000000000000000000036 /* Sources */,
+				B10000000000000000000033 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				B1000000000000000000003C /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				B10000000000000000000032 /* KRDeskCoreTests */,
+			);
+			name = KRDeskCoreTests;
+			productName = KRDeskCoreTests;
+			productReference = B10000000000000000000031 /* KRDeskCoreTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		B10000000000000000000008 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				LastUpgradeCheck = 2720;
+			};
+			buildConfigurationList = B10000000000000000000013 /* Build configuration list for PBXProject "KRDesk" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = B10000000000000000000005;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = B10000000000000000000006 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				B10000000000000000000007 /* krdesk */,
+				B10000000000000000000023 /* KRDeskCore */,
+				B10000000000000000000034 /* KRDeskCoreTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		B1000000000000000000000D /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		B1000000000000000000000B /* Prepare Opus */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/Scripts/prepare-opus.sh",
+			);
+			name = "Prepare Opus";
+			outputPaths = (
+				"$(SRCROOT)/.build/opus/lib/libopus.a",
+				"$(SRCROOT)/.build/opus/include/opus.h",
+				"$(SRCROOT)/.build/opus/COPYING",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "\"$SRCROOT/Scripts/prepare-opus.sh\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		B1000000000000000000000C /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B10000000000000000000024 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B10000000000000000000036 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		B10000000000000000000027 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = B10000000000000000000023 /* KRDeskCore */;
+			targetProxy = B7DD094230BEA8B20083C7B2 /* PBXContainerItemProxy */;
+		};
+		B1000000000000000000003C /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = B10000000000000000000023 /* KRDeskCore */;
+			targetProxy = B7DD094230BEA8B20083C7B2 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		B1000000000000000000000F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = macosx;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		B10000000000000000000010 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = (
+					arm64,
+					x86_64,
+				);
+				CLANG_ENABLE_MODULES = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				ONLY_ACTIVE_ARCH = NO;
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		B10000000000000000000011 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = B10000000000000000000015 /* App.xcconfig */;
+			buildSettings = {
+			};
+			name = Debug;
+		};
+		B10000000000000000000012 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = B10000000000000000000015 /* App.xcconfig */;
+			buildSettings = {
+			};
+			name = Release;
+		};
+		B10000000000000000000025 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				DEFINES_MODULE = YES;
+				PRODUCT_NAME = KRDeskCore;
+				SKIP_INSTALL = YES;
+				SWIFT_INSTALL_OBJC_HEADER = NO;
+			};
+			name = Debug;
+		};
+		B10000000000000000000028 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				DEFINES_MODULE = YES;
+				PRODUCT_NAME = KRDeskCore;
+				SKIP_INSTALL = YES;
+				SWIFT_INSTALL_OBJC_HEADER = NO;
+			};
+			name = Release;
+		};
+		B10000000000000000000037 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.krdesk.core-tests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		B10000000000000000000038 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.krdesk.core-tests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		B10000000000000000000013 /* Build configuration list for PBXProject "KRDesk" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B1000000000000000000000F /* Debug */,
+				B10000000000000000000010 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		B10000000000000000000014 /* Build configuration list for PBXNativeTarget "krdesk" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B10000000000000000000011 /* Debug */,
+				B10000000000000000000012 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		B10000000000000000000026 /* Build configuration list for PBXNativeTarget "KRDeskCore" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B10000000000000000000025 /* Debug */,
+				B10000000000000000000028 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		B10000000000000000000035 /* Build configuration list for PBXNativeTarget "KRDeskCoreTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B10000000000000000000037 /* Debug */,
+				B10000000000000000000038 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = B10000000000000000000008 /* Project object */;
+}
