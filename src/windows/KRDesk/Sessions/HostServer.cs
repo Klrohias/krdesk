@@ -83,12 +83,14 @@ internal sealed class HostServer : IAsyncDisposable
                 return;
             }
             var fec = hello.Features.Contains(Wire.Xor);
+            var textInput = hello.Features.Contains("text-input");
             var welcome = new Proto.Welcome
             {
                 Codec = Wire.H264,
                 Desktop = WindowsDesktop.Available() ? DesktopState.Available : DesktopState.Unavailable
             };
             if (fec) welcome.Features.Add(Wire.Xor);
+            if (textInput) welcome.Features.Add("text-input");
             control.Send(Message.Welcome, welcome);
             var second = await control.Records.ReadAsync(handshake.Token);
             if (second.Type == Message.Close) { _ = second.Read<Proto.Empty>(); return; }
@@ -104,7 +106,7 @@ internal sealed class HostServer : IAsyncDisposable
             if (result != Result.Accepted) { await Finish(control, Message.AuthResult, new Proto.Reply { Result = result }, token); return; }
             Changed?.Invoke();
             control.Send(Message.AuthResult, new Proto.Reply { Result = Result.Accepted, Settings = hello.Settings });
-            await ActiveSession(link, control, requested, fec, owner!);
+            await ActiveSession(link, control, requested, fec, textInput, owner!);
         }
         catch (OperationCanceledException) { }
         catch (ChannelClosedException) { }
@@ -120,12 +122,12 @@ internal sealed class HostServer : IAsyncDisposable
         }
     }
 
-    private async Task ActiveSession(ISessionConnection link, IControlChannel control, Settings settings, bool fec, CancellationTokenSource owner)
+    private async Task ActiveSession(ISessionConnection link, IControlChannel control, Settings settings, bool fec, bool textInput, CancellationTokenSource owner)
     {
         using var pipeline = new HostVideo(link, control, settings, fec);
         var token = owner.Token;
         var video = Task.Factory.StartNew(() => pipeline.Run(token), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
-        var controls = ReadControls(control, pipeline, token);
+        var controls = ReadControls(control, pipeline, textInput, token);
         var pointer = ReadPointer(link, pipeline, token);
         try
         {
@@ -156,7 +158,7 @@ internal sealed class HostServer : IAsyncDisposable
         lock (mutex) if (pendingRelease?.ReleaseAll(true) == true) pendingRelease = null;
     }
 
-    private static async Task ReadControls(IControlChannel control, HostVideo pipeline, CancellationToken token)
+    private static async Task ReadControls(IControlChannel control, HostVideo pipeline, bool textInput, CancellationToken token)
     {
         await foreach (var record in control.Records.ReadAllAsync(token))
         {
@@ -177,6 +179,7 @@ internal sealed class HostServer : IAsyncDisposable
                 case Message.Input:
                     if (record.Body.Length > 1024) throw Wire.Invalid();
                     var input = record.Read<Input>();
+                    if (input.Kind == InputKind.Text && !textInput) throw Wire.Invalid();
                     pipeline.Injector?.Receive(input);
                     break;
                 case Message.Ping:

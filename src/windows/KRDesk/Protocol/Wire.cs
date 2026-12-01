@@ -9,7 +9,7 @@ using Google.Protobuf;
 
 namespace KRDesk.Protocol;
 
-internal enum InputKind { Key, Button, Scroll, ReleaseAll }
+internal enum InputKind { Key, Button, Scroll, ReleaseAll, Text }
 
 internal readonly record struct Settings(uint Bitrate, ushort Fps)
 {
@@ -21,7 +21,7 @@ internal sealed record VideoConfig(uint Generation, Protobuf.Codec Codec, ushort
 internal readonly record struct FrameRef(uint Generation, uint Sequence);
 internal readonly record struct Pointer(uint Sequence, ushort X, ushort Y);
 internal sealed record Input(InputKind Kind, ushort? Key = null, bool? Down = null, byte? Button = null,
-    Pointer? Pointer = null, short? Dx = null, short? Dy = null, byte? Clicks = null);
+    Pointer? Pointer = null, short? Dx = null, short? Dy = null, byte? Clicks = null, string? Text = null);
 internal readonly record struct Frame(FrameRef Ref, ulong Pts, bool Keyframe, byte[] Payload);
 internal readonly record struct AudioPacket(uint Sequence, ulong Pts, byte[] Payload);
 

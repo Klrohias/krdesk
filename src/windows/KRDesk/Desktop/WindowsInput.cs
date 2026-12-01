@@ -100,6 +100,9 @@ internal sealed partial class InputInjector(DesktopRect display)
             if (stopped || !WindowsDesktop.Available()) return;
             switch (input)
             {
+                case { Kind: InputKind.Text, Text: { } text }:
+                    InsertText(text);
+                    break;
                 case { Kind: InputKind.Key, Key: { } usage, Down: { } down }:
                     var scan = HidKeys.Scan(usage);
                     if (scan != 0 && Post(Keyboard(scan, down)) == 1)
@@ -155,6 +158,28 @@ internal sealed partial class InputInjector(DesktopRect display)
     private static uint Button(byte button, bool down) => (uint)((button switch { 0 => 2, 1 => 8, _ => 32 }) << (down ? 0 : 1));
     private static NativeInput Mouse(uint flags, int data = 0, int x = 0, int y = 0) =>
         new() { Mouse = new MouseInput { X = x, Y = y, Data = (uint)data, Flags = flags } };
+    private static void InsertText(string text)
+    {
+        var events = new List<NativeInput>(text.Length * 2);
+        for (var i = 0; i < text.Length; i++)
+        {
+            var unit = text[i];
+            if (unit is '\n' or '\r' or '\t')
+            {
+                if (unit == '\r' && i + 1 < text.Length && text[i + 1] == '\n') i++;
+                var scan = unit == '\t' ? (ushort)0x0f : (ushort)0x1c;
+                events.Add(Keyboard(scan, true));
+                events.Add(Keyboard(scan, false));
+            }
+            else
+            {
+                events.Add(new() { Type = 1, Keyboard = new KeyInput { Scan = unit, Flags = 4 } });
+                events.Add(new() { Type = 1, Keyboard = new KeyInput { Scan = unit, Flags = 6 } });
+            }
+        }
+        Post(CollectionsMarshal.AsSpan(events));
+    }
+
     private static NativeInput Keyboard(ushort scan, bool down) => scan == 0xe145
         ? new() { Type = 1, Keyboard = new KeyInput { Vk = 0x13, Flags = down ? 0u : 2u } }
         : new() { Type = 1, Keyboard = new KeyInput { Scan = (byte)scan, Flags = 8u | (down ? 0u : 2u) | (scan > 255 ? 1u : 0u) } };

@@ -1,3 +1,4 @@
+using System.Text;
 using Google.Protobuf;
 using Proto = KRDesk.Protocol.Protobuf;
 
@@ -88,6 +89,7 @@ internal static class ControlPayload
         { Kind: InputKind.Scroll, Pointer: { } pointer, Dx: { } dx, Dy: { } dy } =>
             new() { Scroll = new() { Pointer = EncodePointer(pointer), Dx = dx, Dy = dy } },
         { Kind: InputKind.ReleaseAll } => new() { ReleaseAll = new() },
+        { Kind: InputKind.Text, Text: { } text } when ValidText(text) => new() { Text = text },
         _ => throw Wire.Invalid()
     };
 
@@ -108,8 +110,11 @@ internal static class ControlPayload
         Proto.Input.EventOneofCase.Scroll when input.Scroll.Pointer is { } pointer =>
             new(InputKind.Scroll, Pointer: DecodePointer(pointer), Dx: checked((short)input.Scroll.Dx), Dy: checked((short)input.Scroll.Dy)),
         Proto.Input.EventOneofCase.ReleaseAll => new(InputKind.ReleaseAll),
+        Proto.Input.EventOneofCase.Text when ValidText(input.Text) => new(InputKind.Text, Text: input.Text),
         _ => throw Wire.Invalid()
     };
+
+    private static bool ValidText(string text) => Encoding.UTF8.GetByteCount(text) is >= 1 and <= 900;
 
     private static Proto.Pointer EncodePointer(Pointer value) => new() { Sequence = value.Sequence, X = value.X, Y = value.Y };
     private static Pointer DecodePointer(Proto.Pointer value) => new(value.Sequence, checked((ushort)value.X), checked((ushort)value.Y));

@@ -101,6 +101,10 @@ static void Vectors()
     Verify(handshake.Count == 5 && handshake[0].Read<Proto.Hello>().Equals(hello) && handshake[1].Read<Proto.Welcome>().Equals(welcome) &&
         handshake[2].Read<Proto.Authentication>().Equals(auth) && handshake[3].Read<Proto.Reply>().Equals(accepted) &&
         handshake[4].Read<Proto.Reply>().Equals(rejected), "Handshake control payloads");
+    var text = new Input(InputKind.Text, Text: "中文🙂");
+    var textRecord = Wire.Record(Message.Input, text);
+    Verify(textRecord.AsSpan().SequenceEqual(Convert.FromHexString("0a0000000c2a0ae4b8ade69687f09f9982")), "Committed text vector");
+    new Wire.ControlReader(false).Receive(textRecord, control => Verify(control.Read<Input>() == text, "Committed text decode"));
     var joined = Wire.Preface.ToArray().Concat(vectors.Take(4).SelectMany(record => record)).ToArray();
     for (var split = 0; split <= joined.Length; split++)
     {
