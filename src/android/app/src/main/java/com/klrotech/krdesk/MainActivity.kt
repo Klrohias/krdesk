@@ -1,5 +1,6 @@
 package com.klrotech.krdesk
 
+import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -14,6 +15,8 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.klrotech.krdesk.ui.home.ViewerHome
+import com.klrotech.krdesk.ui.cloud.CloudAccountActivity
+import com.klrotech.krdesk.ui.cloud.CloudSettingsActivity
 import com.klrotech.krdesk.viewer.ViewerModel
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
@@ -46,10 +49,19 @@ class MainActivity : ComponentActivity() {
                             bars.show(WindowInsetsCompat.Type.systemBars())
                         }
                     }
-                    ViewerHome(viewer)
+                    ViewerHome(
+                        viewer, (application as KRDeskApplication).cloud,
+                        openSettings = { startActivity(Intent(this, CloudSettingsActivity::class.java)) },
+                        openAccount = { startActivity(Intent(this, CloudAccountActivity::class.java)) },
+                    )
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        (application as KRDeskApplication).cloud.refresh()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

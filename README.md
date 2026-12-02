@@ -51,7 +51,7 @@ Open `src/android` in Android Studio with JDK 17+ and Android SDK 36 installed. 
 The Kotlin and Miuix Compose app acts as the viewer. Connect to an enabled macOS host using its address, UDP port and access code. Compare the SHA-256 fingerprint on first connection.
 
 - **设备列表** shows devices after a successful connection, with the most recently connected at the top. Tap a device to fill its address and port in **远程协助**. Deleting it also removes its trusted fingerprint.
-- **远程协助** contains the connection form and stream quality settings. **我的** is reserved for future use.
+- **远程协助** contains the connection form and stream quality settings. Open **我的 → 设置** to configure the cloud platform. **我的** shows the sign-in entry or the signed-in account when cloud features are enabled and an API URL is configured.
 
 Tap the floating button in the full-screen viewer to open the side menu. Drag the button to reposition it or move it to the opposite edge. The menu holds input mode, keyboard, stream quality, audio and disconnect controls.
 
@@ -61,3 +61,7 @@ Tap the floating button in the full-screen viewer to open the side menu. Drag th
 - **键盘** in the side menu opens a docked input bar. **输入法** shows Android’s system IME and sends committed text to a host that supports `text-input`. **键盘** shows the built-in HID keyboard with modifier, function and navigation keys.
 
 The wire protocol and fixtures live in [docs/protocol](docs/protocol/krdesk-1.md).
+
+## Cloud platform demo
+
+Run the [Go cloud demo](src/cloud-platform-demo/README.md) to create an account and manage device registrations in the browser. The [cloud platform protocol](docs/protocol/cloud-platform.md) documents the client-facing HTTP API.

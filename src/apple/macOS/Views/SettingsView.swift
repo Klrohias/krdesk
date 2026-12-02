@@ -5,13 +5,32 @@ import SwiftUI
 struct SettingsView: View {
     @Bindable var host: HostController
     let client: ClientController
+    let cloud: CloudModel
+    @State private var advanced = false
     @State private var fixedCodeDraft = ""
     @State private var savedFixedCode = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
-            DeskPageHeading(title: "设置", subtitle: "配置接入权限、验证码和远程画质。")
+            Text("设置").font(.system(size: 30, weight: .bold)).accessibilityAddTraits(.isHeader)
+            Picker("设置类别", selection: $advanced) {
+                Text("远程设置").tag(false)
+                Text("高级设置").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 300)
 
+            if advanced {
+                CloudSettingsView(cloud: cloud)
+            } else {
+                remoteSettings
+            }
+        }
+    }
+
+    private var remoteSettings: some View {
+        VStack(alignment: .leading, spacing: 24) {
             HStack(alignment: .top, spacing: 18) {
                 VStack(spacing: 18) {
                     permissions

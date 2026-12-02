@@ -2,6 +2,7 @@ import SwiftUI
 
 struct RecentDevicesView: View {
     let client: ClientController
+    let cloud: CloudModel
     let prepareConnection: (Target) -> Void
 
     var body: some View {
@@ -9,6 +10,10 @@ struct RecentDevicesView: View {
             Text("设备列表")
                 .font(.system(size: 30, weight: .bold))
                 .accessibilityAddTraits(.isHeader)
+
+            if cloud.available, cloud.session != nil {
+                CloudDevicesView(cloud: cloud)
+            }
 
             DeskCard(title: "最近连接", icon: "clock.arrow.circlepath") {
                 if client.recentDevices.isEmpty {

@@ -3,8 +3,10 @@ import SwiftUI
 struct MainView: View {
     let host: HostController
     let client: ClientController
+    let cloud: CloudModel
     @State private var destination: Destination? = .assistance
     @State private var focusConnectionCode = false
+    @State private var showingAccount = false
     @Environment(\.openWindow) private var openWindow
 
     private enum Destination: String, CaseIterable, Identifiable {
@@ -24,9 +26,26 @@ struct MainView: View {
 
     var body: some View {
         NavigationSplitView {
-            List(Destination.allCases, selection: $destination) { item in
-                Label(item.rawValue, systemImage: item.icon)
-                    .tag(item)
+            List(selection: $destination) {
+                ForEach(Destination.allCases) { item in
+                    Label(item.rawValue, systemImage: item.icon).tag(item)
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if cloud.available {
+                    VStack(spacing: 0) {
+                        Divider()
+                        Button { showingAccount = true } label: {
+                            Label(cloud.session?.account.username ?? "登录", systemImage: "person.crop.circle")
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(8)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(8)
+                    }
+                }
             }
             .listStyle(.sidebar)
             .navigationSplitViewColumnWidth(min: 165, ideal: 190, max: 235)
@@ -39,13 +58,13 @@ struct MainView: View {
                             destination = .settings
                         }
                     case .devices:
-                        RecentDevicesView(client: client) { target in
+                        RecentDevicesView(client: client, cloud: cloud) { target in
                             guard client.prepareConnection(to: target) else { return }
                             focusConnectionCode = true
                             destination = .assistance
                         }
                     case .settings:
-                        SettingsView(host: host, client: client)
+                        SettingsView(host: host, client: client, cloud: cloud)
                     }
                 }
                 .frame(maxWidth: 980)
@@ -56,6 +75,15 @@ struct MainView: View {
         .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 860, minHeight: 580)
         .tint(DeskStyle.accent)
+        .onChange(of: destination) { _, value in
+            if value == .devices { cloud.refresh() }
+        }
+        .onChange(of: cloud.available) { _, available in
+            if !available { showingAccount = false }
+        }
+        .sheet(isPresented: $showingAccount) {
+            CloudAccountView(cloud: cloud)
+        }
         .sheet(isPresented: Binding(get: { client.deviceConfirmation != nil }, set: { presented in
             if !presented { client.cancelDeviceConfirmation() }
         })) {

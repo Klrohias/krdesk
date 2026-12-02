@@ -24,6 +24,8 @@ The control stream carries Protobuf records. Video shards, Opus packets and poin
 3. Route subsequent server-initiated unidirectional streams to the viewer's recovery receiver. Bound concurrent recovery readers and retire each completed, reset or discarded stream. QUIC's `MAX_STREAMS` limit is cumulative. Use the backend's credit management to replenish the receive window as streams retire.
 4. Queue reliable control writes in order and bound unreliable traffic independently. Finish final control records with a stream FIN, with a bounded drain during shutdown. A failed recovery transfer releases its slot while the session continues. A control or connection failure ends the session and completes pending operations.
 
+A matching `keyframeAck` resumes dependent frames immediately. Desktop hosts allow time to transfer the recovery payload at the target bitrate in addition to the ACK timeout. Apple and Windows recovery readers use an inactivity timeout that restarts as bytes arrive. The 2 MiB frame limit and concurrent stream limit bound memory use during slow transfers.
+
 Apple implements these rules with Network.framework. The dialer starts its `NWConnectionGroup` in DATAGRAM mode and extracts stream 0. `QUICLink` owns readiness, control framing and teardown on one serial queue. `DatagramChannel` owns the lossy flow and `RecoveryStreams` advances the receive limit when a stream is retired.
 
 Windows uses the `Meziantou.Framework.MsQuic` NuGet API for QUIC streams, DATAGRAM and certificate validation. The C# connection owns the control writer, bounded media delivery and recovery tasks. NuGet supplies the OpenSSL MsQuic runtime for Windows 10 and 11.

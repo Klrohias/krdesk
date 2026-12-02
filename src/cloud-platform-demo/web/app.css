@@ -1,0 +1,26 @@
+:root {
+  color-scheme: light;
+  font: 16px/1.55 system-ui, sans-serif;
+  color: #16382e;
+  background: #eff5f1;
+  accent-color: #174e3e;
+}
+
+body { margin: 0; }
+main { width: min(44rem, calc(100% - 2rem)); margin: 2.5rem auto; }
+h1 { font-size: 1.9rem; }
+h2 { margin: 0 0 .75rem; font-size: 1.15rem; }
+section, #status { padding: 1rem; margin: 1rem 0; background: white; border-radius: .65rem; }
+form { display: grid; gap: .75rem; }
+label { display: grid; gap: .2rem; }
+input, button { font: inherit; color: inherit; padding: .5rem .7rem; border: 1px solid #95ac9f; border-radius: .4rem; }
+button { background: #edf6ef; cursor: pointer; }
+button:disabled { opacity: .55; cursor: default; }
+.actions { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem; }
+.account { justify-content: space-between; }
+.account h2 { margin: 0; }
+#status[data-error] { color: #a11f28; }
+#devices { margin-bottom: 0; padding: 0; list-style: none; }
+#devices li { border-top: 1px solid #d8e5dc; padding: .55rem 0; }
+.device-name { flex: 1; min-width: 10rem; overflow-wrap: anywhere; }
+.device-name small { display: block; color: #47675a; }

@@ -6,6 +6,7 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let host = HostController()
     let client = ClientController()
+    let cloud = CloudModel()
 
     private weak var mainWindow: NSWindow?
     private var hideInitialWindow = false
@@ -25,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         hideInitialWindow = hideInitialWindow || launchedAsLoginItem
         host.launch()
+        cloud.restore()
         finishedLaunching = true
         scheduleInitialWindowClose()
     }
@@ -32,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidBecomeActive(_ notification: Notification) {
         host.refreshPermissions()
         host.refreshLogin()
+        cloud.refresh()
     }
 
     func applicationWillTerminate(_ notification: Notification) {

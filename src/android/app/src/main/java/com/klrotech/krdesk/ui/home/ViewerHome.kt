@@ -11,19 +11,22 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.unit.dp
 import com.klrotech.krdesk.R
+import com.klrotech.krdesk.cloud.CloudModel
 import com.klrotech.krdesk.ui.components.HomeHeading
 import com.klrotech.krdesk.ui.session.RemoteDesktop
 import com.klrotech.krdesk.viewer.ViewerModel
 import top.yukonga.miuix.kmp.basic.NavigationBar
 import top.yukonga.miuix.kmp.basic.NavigationItem
 import top.yukonga.miuix.kmp.basic.Scaffold
+import top.yukonga.miuix.kmp.basic.Button
+import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.icons.useful.Personal
 
 private enum class HomeTab { DEVICES, ASSISTANCE, PROFILE }
 
 @Composable
-internal fun ViewerHome(model: ViewerModel) {
+internal fun ViewerHome(model: ViewerModel, cloud: CloudModel, openSettings: () -> Unit, openAccount: () -> Unit) {
     var tab by rememberSaveable { mutableStateOf(HomeTab.DEVICES) }
     if (model.active) {
         RemoteDesktop(model)
@@ -57,10 +60,19 @@ internal fun ViewerHome(model: ViewerModel) {
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
             when (tab) {
-                HomeTab.DEVICES -> DeviceList(model, devicesIcon, openAssistance = { navigate(HomeTab.ASSISTANCE) })
+                HomeTab.DEVICES -> DeviceList(model, cloud, devicesIcon, openAssistance = { navigate(HomeTab.ASSISTANCE) })
                 HomeTab.ASSISTANCE -> ConnectionPage(model)
                 HomeTab.PROFILE -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-                    Box(Modifier.widthIn(max = 620.dp).fillMaxWidth().padding(22.dp)) { HomeHeading("我的") }
+                    Column(Modifier.widthIn(max = 620.dp).fillMaxWidth().padding(22.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        HomeHeading("我的")
+                        if (cloud.available) {
+                            Button(onClick = openAccount, modifier = Modifier.fillMaxWidth()) {
+                                Text(cloud.session?.username ?: "登录云平台")
+                            }
+                        }
+                        Button(onClick = openSettings, modifier = Modifier.fillMaxWidth()) { Text("设置") }
+                    }
                 }
             }
         }

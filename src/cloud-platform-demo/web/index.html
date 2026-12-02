@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>krdesk 云平台</title>
+<link rel="stylesheet" href="/app.css">
+<script type="module" src="/app.js"></script>
+<main>
+  <h1>krdesk 云平台</h1>
+  <p id="status" role="status" hidden></p>
+  <section id="sign-in" aria-labelledby="sign-in-title">
+    <h2 id="sign-in-title">账号</h2>
+    <form id="credentials">
+      <label>用户名 <input name="username" autocomplete="username" required></label>
+      <label>密码 <input type="password" name="password" autocomplete="current-password" minlength="8" required></label>
+      <div class="actions">
+        <button type="submit" value="login">登录</button>
+        <button type="submit" value="register">创建账号</button>
+      </div>
+    </form>
+  </section>
+  <div id="signed-in" hidden>
+    <div class="actions account">
+      <span>当前账号 <strong id="username"></strong></span>
+      <button id="logout" type="button">退出登录</button>
+    </div>
+    <section aria-labelledby="register-title">
+      <h2 id="register-title">当前浏览器</h2>
+      <form id="registration">
+        <label>设备名称 <input name="name" maxlength="80" value="当前浏览器" required></label>
+        <div class="actions">
+          <button type="submit">注册或更新</button>
+          <button id="unregister" type="button">反注册</button>
+        </div>
+      </form>
+    </section>
+    <section aria-labelledby="devices-title">
+      <div class="actions account">
+        <h2 id="devices-title">已注册设备</h2>
+        <button id="refresh" type="button">刷新</button>
+      </div>
+      <ul id="devices"></ul>
+    </section>
+  </div>
+</main>
+</html>
