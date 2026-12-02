@@ -1,6 +1,8 @@
 # krdesk
 
-krdesk is a direct-connect remote desktop app for macOS and Windows, with a viewer for Android. It carries video, Opus system audio, and keyboard and mouse input over QUIC. macOS supports H.264 and HEVC. Windows uses hardware H.264.
+krdesk is a direct-connect remote desktop app for macOS and Windows, with viewers for iPhone, iPad and Android. It carries video, Opus system audio, and keyboard and mouse input over QUIC. macOS supports H.264 and HEVC. Windows uses hardware H.264.
+
+Current builds use the application identity `com.klrotech.krdesk` and start with fresh settings, device trust, and host credentials. Android installs this build as a separate app. On macOS, grant permissions and enable the login item again as needed. A host using a new device key presents a new fingerprint that viewers must verify before reconnecting.
 
 ## Run the Windows app
 
@@ -8,7 +10,7 @@ The WPF app supports Windows 10 22H2 and Windows 11 x64. Build the self-containe
 
 ## Run the macOS app
 
-1. Open `src/macos/KRDesk.xcodeproj` in Xcode 16 or later and run the **krdesk** scheme to develop locally. Run `src/macos/Scripts/build-release.sh` to build the universal ZIP. Builds need Xcode and CMake. The first build downloads the checksum-pinned Opus source archive.
+1. Open `src/apple/KRDesk.xcodeproj` in Xcode 16 or later and run the **krdesk** scheme to develop locally. Run `src/apple/Scripts/build-release.sh` to build the universal ZIP. Builds need Xcode and CMake. The first build downloads the checksum-pinned Opus source archive.
 2. Extract `dist/krdesk-macos.zip` and place `krdesk.app` in Applications. If a different KRDesk is already there, use `~/Applications` to keep both copies. The app is ad-hoc signed. If macOS requires confirmation on first launch, use **System Settings → Privacy & Security → Open Anyway**. [Apple's instructions](https://support.apple.com/en-us/102445)
 3. On the host, open **设置** and grant screen recording and accessibility permissions. If macOS requests an app restart, quit and open krdesk again. Go to **远程协助 → 开启接入** to start listening. **登录时启动** registers the app for the current user. The menu bar icon is available after closing the window.
 4. On the viewer, open **远程协助** and enter the host address, UDP port (default **47321**), and access code. On first connection, compare the fingerprint in the prompt with **查看本机设备指纹** on the host and choose **信任并连接**. krdesk remembers the verified fingerprint for that address and port. If the host identity changes, verify the replacement with the host before using **忘记设备** and connecting again. Set bitrate and frame rate in **设置 → 远程画质** or apply changes from the viewer toolbar during a connection.
@@ -21,17 +23,25 @@ If **远程协助** shows **等待 macOS 授权** while both System Settings swi
 
 Control message schemas live in [`src/protocol`](src/protocol/README.md). Update the viewer and host together when switching from the earlier JSON control encoding.
 
+## Run the iPhone or iPad viewer
+
+Open `src/apple/KRDesk.xcodeproj`, select the **krdesk-ios** scheme, and run it on an iOS or iPadOS 17+ simulator or device. For a physical device, select your team under **Signing & Capabilities** for the iOS target. The two Apple targets use the bundle ID `com.klrotech.krdesk`.
+
+Enter the host address, UDP port and access code. Allow local network access when prompted for a LAN connection and compare the device fingerprint with the host on first connection. Recent connections are available on the connection screen.
+
+Tap or drag on the remote desktop to control it. Long-press or tap with two fingers to right-click, and drag with two fingers to scroll. The toolbar opens the system keyboard with a row of remote keys, mutes remote audio, applies stream quality changes, or disconnects. The app ends the session when it goes into the background.
+
 ## Xcode project
 
-- `src/macos/KRDesk` contains the app target, with SwiftUI scenes in `App`, views in `Views`, and the host, viewer, media and transport code in their own folders.
-- `src/macos/KRDeskCore` contains the wire protocol and access-code logic. `src/macos/KRDeskCoreTests` contains the protocol tests. The Xcode project links this local Swift package. Both builds generate the Swift Protobuf bindings from the shared schema automatically.
-- `src/macos/Configuration` contains the app build settings, Info.plist and Opus module declaration. `src/macos/Scripts` contains the release and dependency setup scripts. `src/macos/Checks` contains the standalone smoke checks.
+- `src/apple/macOS` contains the Mac app and host code. `src/apple/iOS` contains the iPhone and iPad viewer UI. Both targets compile the QUIC client, viewer session and media playback in `src/apple/KRDeskClient`.
+- `src/apple/KRDeskCore` contains the wire protocol and access-code logic. `src/apple/KRDeskCoreTests` contains the protocol tests. The Xcode project links this local Swift package and generates Swift Protobuf bindings from the shared schema during the build.
+- `src/apple/Configuration` contains app build settings and the Opus module declaration. `src/apple/Scripts` contains the release and dependency setup scripts. `src/apple/Checks` contains the standalone smoke checks.
 
 ## Verify
 
-- Use **Product → Test** in the **krdesk** scheme or run `swift test --package-path src/macos` to test protocol framing, code rotation, limits and synthetic 120 fps / 50 Mbps packetization.
-- `src/macos/Checks/run.sh transport` tests the production transport on localhost. Pass `--load` to include real-time 120 fps / 50 Mbps transport load. It binds only to loopback.
-- `src/macos/Checks/run.sh media` checks VideoToolbox video and Opus audio with generated samples.
+- Use **Product → Test** in the **krdesk** scheme or run `swift test --package-path src/apple` to test protocol framing, code rotation, limits and synthetic 120 fps / 50 Mbps packetization.
+- `src/apple/Checks/run.sh transport` tests the production transport on localhost. Pass `--load` to include real-time 120 fps / 50 Mbps transport load. It binds only to loopback.
+- `src/apple/Checks/run.sh media` checks VideoToolbox video and Opus audio with generated samples.
 - On two Macs, check IPv4/IPv6, correct and incorrect codes across all three modes, fingerprint mismatch, spoken audio and moving video, click/drag/keyboard, and live bitrate and frame-rate changes. Close the host's settings window during a session and verify the menu bar can disconnect it. With a physical host, check login item approval, login relaunch, screen lock, sleep, permission revocation, and reconnect after unlocking. Repeat on macOS 14 and an Intel Mac.
 
 ## Android viewer

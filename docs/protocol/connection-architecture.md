@@ -21,7 +21,7 @@ The control stream carries Protobuf records. Video shards, Opus packets and poin
 
 `QUICLink` owns the `NWConnectionGroup` and publishes readiness once TLS, the control stream and the datagram flow are all ready. The dialer creates the group in DATAGRAM mode, then explicitly opens bidirectional stream 0. The viewer's group receives incoming datagrams. A control channel consumes or writes the stream preface and owns the record parser and send budget. Datagrams and recovery streams have independent lifetimes and budgets. If one recovery stream expires, its slot is freed and the session remains open.
 
-The viewer starts `Hello` only after the link is ready. The admission deadline covers `Welcome` and `AuthResult` and reports which reply is pending. The transport separately reports TLS setup, control I/O and idle timeouts. `src/macos/Checks/run.sh transport --load` checks the transport under media load and repeats admission and close against one listener.
+The viewer starts `Hello` only after the link is ready. The admission deadline covers `Welcome` and `AuthResult` and reports which reply is pending. The transport separately reports TLS setup, control I/O and idle timeouts. `src/apple/Checks/run.sh transport --load` checks the transport under media load and repeats admission and close against one listener.
 
 ## Additional reliable channels
 

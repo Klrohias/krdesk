@@ -1,9 +1,9 @@
 syntax = "proto3";
 
-package krdesk.control;
+package com.klrotech.krdesk.protocol;
 
 option swift_prefix = "KRControl_";
-option java_package = "com.krdesk.protocol";
+option java_package = "com.klrotech.krdesk.protocol.protobuf";
 option java_multiple_files = true;
 option csharp_namespace = "KRDesk.Protocol.Protobuf";
 

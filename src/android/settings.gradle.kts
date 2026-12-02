@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "krdesk-android"
+rootProject.name = "klrotech-krdesk-android"
 include(":app", ":protocol")

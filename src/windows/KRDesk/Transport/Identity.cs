@@ -7,7 +7,7 @@ namespace KRDesk.Transport;
 
 internal sealed class DeviceStore(string directory)
 {
-    internal static DeviceStore ForUser() => new(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "krdesk"));
+    internal static DeviceStore ForUser() => new(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "com.klrotech.krdesk"));
 
     internal X509Certificate2 LoadIdentity()
     {

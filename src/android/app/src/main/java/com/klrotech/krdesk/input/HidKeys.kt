@@ -1,0 +1,45 @@
+package com.klrotech.krdesk.input
+
+import android.view.KeyEvent
+
+internal fun hidUsage(key: Int): Int? = when (key) {
+    in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> key - KeyEvent.KEYCODE_A + 4
+    in KeyEvent.KEYCODE_1..KeyEvent.KEYCODE_9 -> key - KeyEvent.KEYCODE_1 + 30
+    in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 -> key - KeyEvent.KEYCODE_F1 + 58
+    KeyEvent.KEYCODE_0 -> 39
+    KeyEvent.KEYCODE_ENTER -> 40
+    KeyEvent.KEYCODE_ESCAPE -> 41
+    KeyEvent.KEYCODE_DEL -> 42
+    KeyEvent.KEYCODE_TAB -> 43
+    KeyEvent.KEYCODE_SPACE -> 44
+    KeyEvent.KEYCODE_MINUS -> 45
+    KeyEvent.KEYCODE_EQUALS -> 46
+    KeyEvent.KEYCODE_LEFT_BRACKET -> 47
+    KeyEvent.KEYCODE_RIGHT_BRACKET -> 48
+    KeyEvent.KEYCODE_BACKSLASH -> 49
+    KeyEvent.KEYCODE_SEMICOLON -> 51
+    KeyEvent.KEYCODE_APOSTROPHE -> 52
+    KeyEvent.KEYCODE_GRAVE -> 53
+    KeyEvent.KEYCODE_COMMA -> 54
+    KeyEvent.KEYCODE_PERIOD -> 55
+    KeyEvent.KEYCODE_SLASH -> 56
+    KeyEvent.KEYCODE_CAPS_LOCK -> 57
+    KeyEvent.KEYCODE_MOVE_HOME -> 74
+    KeyEvent.KEYCODE_PAGE_UP -> 75
+    KeyEvent.KEYCODE_FORWARD_DEL -> 76
+    KeyEvent.KEYCODE_MOVE_END -> 77
+    KeyEvent.KEYCODE_PAGE_DOWN -> 78
+    KeyEvent.KEYCODE_DPAD_RIGHT -> 79
+    KeyEvent.KEYCODE_DPAD_LEFT -> 80
+    KeyEvent.KEYCODE_DPAD_DOWN -> 81
+    KeyEvent.KEYCODE_DPAD_UP -> 82
+    KeyEvent.KEYCODE_CTRL_LEFT -> 224
+    KeyEvent.KEYCODE_SHIFT_LEFT -> 225
+    KeyEvent.KEYCODE_ALT_LEFT -> 226
+    KeyEvent.KEYCODE_META_LEFT -> 227
+    KeyEvent.KEYCODE_CTRL_RIGHT -> 228
+    KeyEvent.KEYCODE_SHIFT_RIGHT -> 229
+    KeyEvent.KEYCODE_ALT_RIGHT -> 230
+    KeyEvent.KEYCODE_META_RIGHT -> 231
+    else -> null
+}

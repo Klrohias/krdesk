@@ -4,11 +4,11 @@ plugins {
 }
 
 android {
-    namespace = "com.krdesk.android"
+    namespace = "com.klrotech.krdesk"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.krdesk.android"
+        applicationId = "com.klrotech.krdesk"
         minSdk = 34
         targetSdk = 36
         versionCode = 1

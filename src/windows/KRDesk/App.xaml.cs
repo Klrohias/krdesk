@@ -9,7 +9,7 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
-        instance = new Mutex(false, @"Local\krdesk-" + System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value);
+        instance = new Mutex(false, @"Local\com.klrotech.krdesk-" + System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value);
         var acquired = false;
         try { acquired = instance.WaitOne(0); }
         catch (AbandonedMutexException) { acquired = true; }
