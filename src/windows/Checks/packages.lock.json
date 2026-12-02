@@ -12,6 +12,11 @@
         "resolved": "3.36.2",
         "contentHash": "Ci1q1iJg74qAE5riTA2FbMS0wPbpruPQI/JQ9DrAsRo2VsSxgt1e/pmxGxgrci+pXJEgrSYg2vPl8rrStZkclQ=="
       },
+      "Meziantou.Framework.MsQuic": {
+        "type": "Transitive",
+        "resolved": "1.0.0",
+        "contentHash": "4SdfH5c3NtQGnyjWT4ybPhslrKpe6D+7JGXgQPM7MKSTKApdEZl4SVzfvm/5Xhc11jTyxu9KORly2NI9iYiXmA=="
+      },
       "NAudio.Core": {
         "type": "Transitive",
         "resolved": "2.2.1",
@@ -85,6 +90,7 @@
         "dependencies": {
           "Concentus": "[2.2.2, )",
           "Google.Protobuf": "[3.36.2, )",
+          "Meziantou.Framework.MsQuic": "[1.0.0, )",
           "NAudio.Wasapi": "[2.2.1, )",
           "Vortice.Direct3D11": "[3.8.3, )",
           "Vortice.MediaFoundation": "[3.8.3, )"

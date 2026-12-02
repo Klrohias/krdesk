@@ -13,6 +13,7 @@ struct MediaProbe {
             try checkVideo(.h264)
             if VideoEncoder.offersHEVC { try checkVideo(.hevc) }
             else { print("HEVC hardware encoder unavailable on this machine.") }
+            try checkVideoClock()
             try checkAudio()
         } catch {
             FileHandle.standardError.write(Data("Media smoke test failed: \(error)\n".utf8))
@@ -56,6 +57,19 @@ struct MediaProbe {
         guard decoded.wait(timeout: .now() + 4) == .success, let output = decodedImage.withLock({ $0 })?.buffer,
               CVPixelBufferGetWidth(output) == width, CVPixelBufferGetHeight(output) == height else { throw Failure.decode }
         print("Verified \(codec.rawValue) VideoToolbox encode, parameter sets, and decode.")
+    }
+
+    private static func checkVideoClock() throws {
+        let clock = PlaybackClock()
+        clock.observeVideo(pts: 1_000_000, arrival: 2_300_000)
+        clock.observeVideo(pts: 1_320_000, arrival: 2_320_000)
+        guard clock.dueTime(for: 1_320_000, received: 2_320_000) == 2_365_000 else { throw Failure.decode }
+
+        let audioClock = PlaybackClock()
+        _ = audioClock.dueTime(for: 1_000_000, received: 2_000_000, observeAudio: true)
+        audioClock.observeVideo(pts: 1_070_000, arrival: 2_170_000)
+        guard audioClock.dueTime(for: 1_070_000, received: 2_170_000) == 2_115_000 else { throw Failure.decode }
+        print("Verified a delayed video recovery frame does not pin later presentation times, and active audio remains the clock reference.")
     }
 
     private static func checkAudio() throws {

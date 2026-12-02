@@ -3,40 +3,40 @@ import KRDeskCore
 import Network
 import os
 
-/// The bounded, lossy channels of one QUIC connection.
-final class QUICDatagrams: @unchecked Sendable {
-    private let queue: DispatchQueue
-    private let host: Bool
-    private let connection: NWConnection
-    private let onReady: () -> Void
-    private let onPacket: (Data) -> Void
-    private let onFailure: (Error) -> Void
+/// The connection queue owns the flow. Producers reserve capacity before scheduling work on it.
+final class DatagramChannel: @unchecked Sendable {
     private let videoSlots = DispatchSemaphore(value: 3)
     private let audioSlots = DispatchSemaphore(value: 8)
     private let pointerSlots = DispatchSemaphore(value: 2)
-    private var budget = Wire.maximumDatagramBytes
-    private var ready = false
-    private var closed = false
+    private var flow: NWConnection?
+    private var payloadLimit: Int?
 
-    init(_ connection: NWConnection, queue: DispatchQueue, host: Bool, ready: @escaping () -> Void,
-         packet: @escaping (Data) -> Void, failure: @escaping (Error) -> Void) {
-        self.connection = connection
-        self.queue = queue
-        self.host = host
-        onReady = ready
-        onPacket = packet
-        onFailure = failure
-    }
-
-    func start() {
-        connection.stateUpdateHandler = { [weak self] state in self?.stateChanged(state) }
+    func attach(_ connection: NWConnection, queue: DispatchQueue, receive: (@Sendable (Data) -> Void)?,
+                ready: @escaping @Sendable () -> Void, failure: @escaping @Sendable (Error) -> Void) {
+        flow = connection
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
+            guard let self, let connection, self.flow === connection else { return }
+            switch state {
+            case .ready where self.payloadLimit == nil:
+                let metadata = connection.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata
+                let limit = min(Wire.maximumDatagramBytes, metadata?.usableDatagramFrameSize ?? 0)
+                guard limit >= Wire.Fragment.headerBytes + 256 else { failure(QUICError.datagrams); return }
+                self.payloadLimit = limit
+                if let receive { self.read(connection, deliver: receive, failure: failure) }
+                ready()
+            case .failed(let error): failure(error)
+            case .cancelled: failure(QUICError.disconnected)
+            default: break
+            }
+        }
         connection.start(queue: queue)
     }
 
-    func sendVideo(_ frame: Wire.VideoFrame, fec: Bool, rejected: @escaping @Sendable () -> Void) -> Bool {
-        guard host, videoSlots.wait(timeout: .now()) == .success else { return false }
+    func sendVideo(_ frame: Wire.VideoFrame, fec: Bool, queue: DispatchQueue,
+                   rejected: @escaping @Sendable () -> Void) -> Bool {
+        guard videoSlots.wait(timeout: .now()) == .success else { return false }
         queue.async { [self] in
-            guard ready, !closed, let packets = try? Wire.Fragment.packetize(frame, limit: budget, fec: fec) else {
+            guard let flow, let payloadLimit, let packets = try? Wire.Fragment.packetize(frame, limit: payloadLimit, fec: fec) else {
                 videoSlots.signal()
                 rejected()
                 return
@@ -44,12 +44,14 @@ final class QUICDatagrams: @unchecked Sendable {
             let batch = DispatchGroup()
             let failed = OSAllocatedUnfairLock(initialState: false)
             let context = NWConnection.ContentContext(identifier: "video", expiration: 50, priority: 0.4)
-            for packet in packets {
-                batch.enter()
-                connection.send(content: packet, contentContext: context, completion: .contentProcessed { error in
-                    if error != nil { failed.withLock { $0 = true } }
-                    batch.leave()
-                })
+            flow.batch {
+                for packet in packets {
+                    batch.enter()
+                    flow.send(content: packet, contentContext: context, completion: .contentProcessed { error in
+                        if error != nil { failed.withLock { $0 = true } }
+                        batch.leave()
+                    })
+                }
             }
             batch.notify(queue: queue) { [videoSlots] in
                 videoSlots.signal()
@@ -59,55 +61,36 @@ final class QUICDatagrams: @unchecked Sendable {
         return true
     }
 
-    func sendAudio(_ packet: Wire.AudioPacket) {
-        guard host else { return }
-        send(packet.datagram, context: .init(identifier: "audio", expiration: 45, priority: 0.85), slots: audioSlots)
+    func sendAudio(_ bytes: Data, queue: DispatchQueue) {
+        send(bytes, context: .init(identifier: "audio", expiration: 45, priority: 0.85), slots: audioSlots, queue: queue)
     }
 
-    func sendPointer(_ point: Wire.Pointer) {
-        guard !host else { return }
-        send(point.datagram, context: .init(identifier: "pointer", expiration: 25, priority: 0.95), slots: pointerSlots)
+    func sendPointer(_ bytes: Data, queue: DispatchQueue) {
+        send(bytes, context: .init(identifier: "pointer", expiration: 25, priority: 0.95), slots: pointerSlots, queue: queue)
     }
 
-    func cancel() {
-        closed = true
-        connection.stateUpdateHandler = nil
-        connection.cancel()
+    func close() {
+        flow?.stateUpdateHandler = nil
+        flow?.cancel()
+        flow = nil
+        payloadLimit = nil
     }
 
-    private func send(_ bytes: Data, context: NWConnection.ContentContext, slots: DispatchSemaphore) {
+    private func send(_ bytes: Data, context: NWConnection.ContentContext, slots: DispatchSemaphore, queue: DispatchQueue) {
         guard slots.wait(timeout: .now()) == .success else { return }
         queue.async { [self] in
-            guard ready, !closed, bytes.count <= budget else { slots.signal(); return }
-            connection.send(content: bytes, contentContext: context, completion: .contentProcessed { _ in slots.signal() })
+            guard let flow, let payloadLimit, bytes.count <= payloadLimit else { slots.signal(); return }
+            flow.send(content: bytes, contentContext: context, completion: .contentProcessed { _ in slots.signal() })
         }
     }
 
-    private func stateChanged(_ state: NWConnection.State) {
-        guard !closed else { return }
-        switch state {
-        case .ready where !ready:
-            let metadata = connection.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata
-            if let size = metadata?.usableDatagramFrameSize {
-                guard size >= Wire.Fragment.headerBytes + 256 else { onFailure(QUICError.datagrams); return }
-                budget = min(Wire.maximumDatagramBytes, size)
-            }
-            ready = true
-            // The dialer's initial DATAGRAM flow is delivered by NWConnectionGroup.
-            if host { receive() }
-            onReady()
-        case .failed(let error): onFailure(QUICError.setup("QUIC 数据报通道", error))
-        case .cancelled: onFailure(QUICError.disconnected)
-        default: break
-        }
-    }
-
-    private func receive() {
-        connection.receiveMessage { [weak self] bytes, _, _, error in
-            guard let self, !self.closed else { return }
-            if let error { self.onFailure(QUICError.setup("QUIC 数据报通道", error)); return }
-            if let bytes { self.onPacket(bytes) }
-            self.receive()
+    private func read(_ connection: NWConnection, deliver: @escaping @Sendable (Data) -> Void,
+                      failure: @escaping @Sendable (Error) -> Void) {
+        connection.receiveMessage { [weak self, weak connection] bytes, _, _, error in
+            guard let self, let connection, self.flow === connection else { return }
+            if let error { failure(error); return }
+            if let bytes { deliver(bytes) }
+            self.read(connection, deliver: deliver, failure: failure)
         }
     }
 }

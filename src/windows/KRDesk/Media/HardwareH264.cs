@@ -73,7 +73,8 @@ internal sealed partial class HardwareH264 : IDisposable
             transform.ProcessMessage(TMessageType.MessageSetD3DManager, (nuint)manager.NativePointer);
             var iid = CodecApi;
             Marshal.QueryInterface(transform.NativePointer, in iid, out codecApi);
-            _ = Option(LowLatency, 11, ushort.MaxValue);
+            // The inbox H.264 decoder takes VT_UI4; encoders and some vendor decoders take VT_BOOL.
+            if (encoder || !Option(LowLatency, 19, 1)) _ = Option(LowLatency, 11, ushort.MaxValue);
             if (encoder)
             {
                 _ = Option(RealTime, 11, ushort.MaxValue);

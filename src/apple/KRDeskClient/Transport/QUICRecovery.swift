@@ -2,34 +2,22 @@ import Foundation
 import KRDeskCore
 import Network
 
-/// Each recovery stream carries one keyframe and is independently cancellable.
-final class QUICRecovery: @unchecked Sendable {
+/// A recovery frame is an independently cancellable unidirectional stream.
+final class RecoveryStreams: @unchecked Sendable {
     private struct Transfer {
         let connection: NWConnection
         var bytes = Data()
     }
 
-    private let group: NWConnectionGroup
-    private let queue: DispatchQueue
-    private let onFrame: (Wire.VideoFrame) -> Void
-    private let onActivity: () -> Void
+    static let receiveWindow = 4
     private var sending: NWConnection?
     private var receiving: [ObjectIdentifier: Transfer] = [:]
+    private var receiveLimit = receiveWindow
 
-    init(group: NWConnectionGroup, queue: DispatchQueue, frame: @escaping (Wire.VideoFrame) -> Void,
-         activity: @escaping () -> Void) {
-        self.group = group
-        self.queue = queue
-        onFrame = frame
-        onActivity = activity
-    }
-
-    func send(_ frame: Wire.VideoFrame) {
-        guard frame.keyframe, (1...Wire.maximumFrameBytes).contains(frame.payload.count) else { return }
-        finishSend()
-        let options = NWProtocolQUIC.Options()
-        options.direction = .unidirectional
-        guard let connection = group.extract(using: options) else { return }
+    func send(_ frame: Wire.VideoFrame, queue: DispatchQueue,
+              extract: () -> NWConnection?) {
+        cancelSend()
+        guard let connection = extract() else { return }
         sending = connection
         connection.stateUpdateHandler = { [weak self, weak connection] state in
             guard let self, let connection, self.sending === connection else { return }
@@ -39,65 +27,77 @@ final class QUICRecovery: @unchecked Sendable {
                 connection.send(content: frame.recoveryRecord(), contentContext: .finalMessage, isComplete: true,
                                 completion: .contentProcessed { [weak self, weak connection] error in
                     guard let self, let connection, self.sending === connection, error != nil else { return }
-                    self.finishSend()
+                    self.cancelSend()
                 })
-            case .failed, .cancelled: self.finishSend()
+            case .failed, .cancelled: self.cancelSend()
             default: break
             }
         }
         connection.start(queue: queue)
     }
 
-    func accept(_ connection: NWConnection) {
-        guard receiving.count < 2 else { connection.cancel(); return }
+    func receive(_ connection: NWConnection, queue: DispatchQueue,
+                 frame: @escaping @Sendable (Wire.VideoFrame) -> Void) {
+        guard receiving.count < 2 else { retire(connection); return }
         let id = ObjectIdentifier(connection)
         receiving[id] = Transfer(connection: connection)
         connection.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .failed, .cancelled: self?.discard(id)
-            default: break
-            }
+            if case .failed = state { self?.discard(id) }
+            if case .cancelled = state { self?.discard(id) }
         }
-        receive(connection, id: id)
-        queue.asyncAfter(deadline: .now() + .milliseconds(800)) { [weak self, weak connection] in
+        receiveNext(connection, id: id, frame: frame)
+        queue.asyncAfter(deadline: .now() + .seconds(2)) { [weak self, weak connection] in
             guard let connection, self?.receiving[id]?.connection === connection else { return }
             self?.discard(id)
         }
     }
 
-    func finishSend() {
+    func cancelSend() {
         sending?.stateUpdateHandler = nil
         sending?.cancel()
         sending = nil
     }
 
-    func cancel() {
-        finishSend()
-        for id in Array(receiving.keys) { discard(id) }
+    func close() {
+        cancelSend()
+        for transfer in receiving.values {
+            transfer.connection.stateUpdateHandler = nil
+            transfer.connection.cancel()
+        }
+        receiving.removeAll()
     }
 
-    private func receive(_ connection: NWConnection, id: ObjectIdentifier) {
+    private func receiveNext(_ connection: NWConnection, id: ObjectIdentifier,
+                             frame: @escaping @Sendable (Wire.VideoFrame) -> Void) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self, weak connection] data, _, complete, error in
             guard let self, let connection, self.receiving[id]?.connection === connection else { return }
             let limit = Wire.maximumFrameBytes + Wire.VideoFrame.recoveryHeaderBytes
             if let data, !data.isEmpty {
                 guard data.count <= limit - (self.receiving[id]?.bytes.count ?? 0) else { self.discard(id); return }
                 self.receiving[id]?.bytes.append(data)
-                self.onActivity()
             }
             if complete || error != nil {
                 let bytes = self.receiving[id]?.bytes
                 self.discard(id)
-                if complete, error == nil, let bytes, let frame = try? Wire.VideoFrame(recoveryRecord: bytes) {
-                    self.onFrame(frame)
-                }
-            } else { self.receive(connection, id: id) }
+                if complete, error == nil, let bytes, let decoded = try? Wire.VideoFrame(recoveryRecord: bytes) { frame(decoded) }
+            } else { self.receiveNext(connection, id: id, frame: frame) }
         }
     }
 
     private func discard(_ id: ObjectIdentifier) {
         guard let transfer = receiving.removeValue(forKey: id) else { return }
-        transfer.connection.stateUpdateHandler = nil
-        transfer.connection.cancel()
+        retire(transfer.connection)
+    }
+
+    func retire(_ connection: NWConnection) {
+        // MAX_STREAMS is cumulative. Return one slot for each finished or abandoned stream.
+        receiveLimit += 1
+        if let metadata = connection.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata {
+            if receiveLimit > metadata.localMaxStreamsUnidirectional {
+                metadata.localMaxStreamsUnidirectional = receiveLimit
+            }
+        }
+        connection.stateUpdateHandler = nil
+        connection.cancel()
     }
 }

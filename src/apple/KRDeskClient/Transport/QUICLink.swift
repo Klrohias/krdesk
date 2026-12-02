@@ -2,28 +2,30 @@ import Foundation
 import KRDeskCore
 import Network
 import Security
-import os
 
-/// Owns one QUIC association and coordinates its independently managed channels.
+/// All Network.framework callbacks and connection state run on this queue.
 final class QUICLink: SessionConnection, @unchecked Sendable {
-    private enum Lifecycle { case idle, connecting, ready, closed }
-    private enum Channel: Hashable { case control, datagrams }
-    private struct Channels: Sendable {
-        var control: QUICControlStream?
-        var datagrams: QUICDatagrams?
-    }
+    private enum Role { case host, viewer }
+    private enum Phase { case new, opening, active, draining, closed }
 
-    let queue: DispatchQueue
+    let queue = DispatchQueue(label: "com.klrotech.krdesk.quic-session", qos: .userInteractive)
+    private let role: Role
     private let group: NWConnectionGroup
-    private let host: Bool
-    private let pinRejected = OSAllocatedUnfairLock(initialState: false)
-    private let channels = OSAllocatedUnfairLock(initialState: Channels())
-    private var lifecycle = Lifecycle.idle
-    private var tlsReady = false
-    private var readyChannels: Set<Channel> = []
-    private var unclassified: [ObjectIdentifier: NWConnection] = [:]
-    private var recoveryChannel: QUICRecovery?
-    private var lastReceive: UInt64 = 0
+    private let pinCheck: PinCheck?
+    private let media = DatagramChannel()
+    private let recoveryStreams = RecoveryStreams()
+    private let controlSlots = DispatchSemaphore(value: 128)
+    private var phase = Phase.new
+    private var transportReady = false
+    private var datagramReady = false
+    private var controlStream: NWConnection?
+    private var controlReady = false
+    private var candidates: [ObjectIdentifier: NWConnection] = [:]
+    private var decoder = Wire.ControlReader()
+    private var peerFinished = false
+    private var localFinished = false
+    private var admissionDeadline: DispatchWorkItem?
+    private var drainDeadline: DispatchWorkItem?
 
     var ready: (() -> Void)?
     var control: ((Wire.Control) -> Void)?
@@ -33,142 +35,207 @@ final class QUICLink: SessionConnection, @unchecked Sendable {
     var recovery: ((Wire.VideoFrame) -> Void)?
     var closed: ((Error?) -> Void)?
 
-    // Read on the connection queue.
-    var admissionSource: String { channels.withLock { $0.control }?.peerAddress ?? "unknown" }
-    var controlStreamID: UInt64? { channels.withLock { $0.control }?.streamID }
+    var admissionSource: String {
+        guard let stream = controlStream,
+              case .hostPort(let host, _) = stream.currentPath?.remoteEndpoint ?? stream.endpoint else { return "unknown" }
+        return String(describing: host)
+    }
+
+    var controlStreamID: UInt64? { controlStream.flatMap(streamIdentifier) }
 
     init(serverGroup: NWConnectionGroup) {
-        host = true
+        role = .host
         group = serverGroup
-        queue = DispatchQueue(label: "com.klrotech.krdesk.host-connection", qos: .userInteractive)
+        pinCheck = nil
     }
 
     init(host: String, port: UInt16, pin: DevicePin) throws {
-        guard let port = NWEndpoint.Port(rawValue: port) else { throw QUICError.channel }
-        self.host = false
-        let queue = DispatchQueue(label: "com.klrotech.krdesk.viewer-connection", qos: .userInteractive)
-        self.queue = queue
+        role = .viewer
+        let endpoint = try quicEndpoint(host: host, port: port)
         let options = quicOptions()
-        // Creating the group in DATAGRAM mode leaves bidirectional stream 0 for control.
         options.isDatagram = true
-        let pinRejected = pinRejected
+        let verification = PinCheck()
+        pinCheck = verification
         sec_protocol_options_set_verify_block(options.securityProtocolOptions, { _, trust, complete in
-            let valid = DevicePin(trust: sec_trust_copy_ref(trust).takeRetainedValue()) == pin
-            pinRejected.withLock { $0 = !valid }
-            complete(valid)
+            verification.rejected = DevicePin(trust: sec_trust_copy_ref(trust).takeRetainedValue()) != pin
+            complete(!verification.rejected)
         }, queue)
-        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: port)
         group = NWConnectionGroup(with: NWMultiplexGroup(to: endpoint), using: NWParameters(quic: options))
     }
 
     func start() {
         queue.async { [self] in
-            guard lifecycle == .idle else { return }
-            lifecycle = .connecting
-            recoveryChannel = QUICRecovery(group: group, queue: queue, frame: { [weak self] in self?.recovery?($0) },
-                                           activity: { [weak self] in self?.noteActivity() })
-            group.newConnectionHandler = { [weak self] in self?.accept($0) }
-            group.stateUpdateHandler = { [weak self] in self?.stateChanged($0) }
-            if !host {
+            guard phase == .new else { return }
+            phase = .opening
+            group.stateUpdateHandler = { [weak self] in self?.groupChanged($0) }
+            group.newConnectionHandler = { [weak self] stream in
+                guard let self else { stream.cancel(); return }
+                self.accept(stream)
+            }
+            if role == .viewer {
                 group.setReceiveHandler(maximumMessageSize: Wire.maximumDatagramBytes, rejectOversizedMessages: true) {
                     [weak self] _, bytes, _ in
-                    if let bytes { self?.deliverDatagram(bytes) }
+                    if let bytes { self?.receiveDatagram(bytes) }
                 }
             }
-            group.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + .seconds(10)) { [weak self] in
-                guard let self, self.lifecycle == .connecting else { return }
-                self.finish(self.pinError ?? QUICError.setup(self.setupStage, nil))
+            let deadline = DispatchWorkItem { [weak self] in
+                guard let self, self.phase == .opening else { return }
+                self.end(self.setupError(nil))
             }
+            admissionDeadline = deadline
+            queue.asyncAfter(deadline: .now() + .seconds(10), execute: deadline)
+            group.start(queue: queue)
         }
     }
 
-    func stop(after seconds: Double = 0) {
-        queue.asyncAfter(deadline: .now() + seconds) { [self] in finish(nil) }
+    func stop(gracefully: Bool) {
+        queue.async { [self] in
+            guard gracefully, phase == .active, let stream = controlStream else {
+                if !gracefully || phase != .draining { end(nil) }
+                return
+            }
+            phase = .draining
+            let deadline = DispatchWorkItem { [self] in end(nil) }
+            drainDeadline = deadline
+            queue.asyncAfter(deadline: .now() + .seconds(2), execute: deadline)
+            // The FIN follows all previously submitted control bytes on this stream.
+            stream.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] error in
+                guard let self, self.phase == .draining else { return }
+                self.localFinished = true
+                if error != nil || self.peerFinished { self.end(nil) }
+            })
+        }
     }
 
     func send<T: Wire.ControlPayload>(_ type: Wire.Message, _ value: T) {
         do {
             let record = try Wire.control(type, value)
-            if let stream = channels.withLock({ $0.control }) { stream.send(type, record: record) }
-            else if type != .close { fail(QUICError.setup("控制流就绪", QUICError.channel)) }
-        } catch { fail(QUICError.controlIO("编码", type, error)) }
+            guard controlSlots.wait(timeout: .now()) == .success else {
+                queue.async { [weak self] in self?.end(QUICError.backpressure) }
+                return
+            }
+            let slots = controlSlots
+            queue.async { [weak self] in
+                guard let self, self.phase == .active, let stream = self.controlStream else { slots.signal(); return }
+                stream.send(content: record, contentContext: .defaultMessage, completion: .contentProcessed { [weak self] error in
+                    slots.signal()
+                    guard let self, self.phase == .active, let error else { return }
+                    self.end(QUICError.controlIO("发送", type, error))
+                })
+            }
+        } catch {
+            queue.async { [weak self] in self?.end(QUICError.controlIO("编码", type, error)) }
+        }
     }
 
     func sendVideo(_ frame: Wire.VideoFrame, fec: Bool, rejected: @escaping @Sendable () -> Void) -> Bool {
-        channels.withLock { $0.datagrams }?.sendVideo(frame, fec: fec, rejected: rejected) ?? false
+        role == .host && media.sendVideo(frame, fec: fec, queue: queue, rejected: rejected)
     }
 
-    func sendAudio(_ packet: Wire.AudioPacket) { channels.withLock { $0.datagrams }?.sendAudio(packet) }
-    func sendPointer(_ point: Wire.Pointer) { channels.withLock { $0.datagrams }?.sendPointer(point) }
-    func sendRecovery(_ frame: Wire.VideoFrame) { queue.async { [weak self] in self?.recoveryChannel?.send(frame) } }
-    func finishRecovery() { queue.async { [weak self] in self?.recoveryChannel?.finishSend() } }
-
-    private var pinError: QUICError? { pinRejected.withLock { $0 } ? .deviceChanged : nil }
-
-    private var setupStage: String {
-        if !tlsReady { return "QUIC/TLS 握手" }
-        if !readyChannels.contains(.control) { return "控制流就绪" }
-        if !readyChannels.contains(.datagrams) { return "QUIC 数据报通道就绪" }
-        return "QUIC 连接"
+    func sendAudio(_ audio: Wire.AudioPacket) {
+        if role == .host { media.sendAudio(audio.datagram, queue: queue) }
     }
 
-    private func stateChanged(_ state: NWConnectionGroup.State) {
-        guard lifecycle != .closed else { return }
-        trace("group \(state)")
+    func sendPointer(_ pointer: Wire.Pointer) {
+        if role == .viewer { media.sendPointer(pointer.datagram, queue: queue) }
+    }
+
+    func sendRecovery(_ frame: Wire.VideoFrame) {
+        queue.async { [weak self] in
+            guard let self, self.role == .host, self.phase == .active,
+                  frame.keyframe, (1...Wire.maximumFrameBytes).contains(frame.payload.count) else { return }
+            self.recoveryStreams.send(frame, queue: self.queue) {
+                self.extract(datagram: false, direction: .unidirectional)
+            }
+        }
+    }
+
+    func finishRecovery() { queue.async { [weak self] in self?.recoveryStreams.cancelSend() } }
+
+    private func setupError(_ error: Error?) -> QUICError {
+        if pinCheck?.rejected == true { return .deviceChanged }
+        if !transportReady { return .setup("QUIC/TLS 握手", error) }
+        if !datagramReady { return .setup("QUIC 数据报协商", error) }
+        return .setup("控制流前缀", error)
+    }
+
+    private func groupChanged(_ state: NWConnectionGroup.State) {
+        guard phase != .closed else { return }
         switch state {
-        case .ready where !tlsReady:
-            tlsReady = true
-            if !host {
-                let options = channelOptions()
-                options.direction = .bidirectional
-                options.isDatagram = false
-                guard let stream = group.extract(using: options) else { finish(QUICError.channel); return }
+        case .ready where !transportReady:
+            transportReady = true
+            if role == .viewer {
+                guard let stream = extract(datagram: false) else { end(QUICError.channel); return }
                 installControl(stream, outbound: true)
             }
-            let options = channelOptions()
-            options.isDatagram = true
-            guard let flow = group.extract(using: options) else { finish(QUICError.datagrams); return }
-            let datagrams = QUICDatagrams(flow, queue: queue, host: host, ready: { [weak self] in self?.channelReady(.datagrams) },
-                                         packet: { [weak self] in self?.deliverDatagram($0) },
-                                         failure: { [weak self] in self?.finish($0) })
-            channels.withLock { $0.datagrams = datagrams }
-            datagrams.start()
-        case .failed(let error): finish(pinError ?? QUICError.setup(setupStage, error))
-        case .waiting where pinError != nil: finish(QUICError.deviceChanged)
-        case .cancelled: finish(QUICError.disconnected)
+            guard let datagrams = extract(datagram: true) else { end(QUICError.datagrams); return }
+            let receive: (@Sendable (Data) -> Void)?
+            if role == .host { receive = { [weak self] bytes in self?.receiveDatagram(bytes) } }
+            else { receive = nil }
+            media.attach(datagrams, queue: queue, receive: receive,
+                         ready: { [weak self] in
+                             self?.datagramReady = true
+                             self?.activate()
+                         }, failure: { [weak self] in self?.transportFailed($0) })
+        case .failed(let error): transportFailed(error)
+        case .waiting where pinCheck?.rejected == true: end(QUICError.deviceChanged)
+        case .cancelled: transportFailed(QUICError.disconnected)
         default: break
         }
     }
 
-    private func channelOptions() -> NWProtocolQUIC.Options {
+    private func transportFailed(_ error: Error) {
+        if phase == .opening { end(setupError(error)) }
+        else { end(phase == .draining || peerFinished ? nil : error) }
+    }
+
+    private func extract(datagram: Bool, direction: NWProtocolQUIC.Options.Direction = .bidirectional) -> NWConnection? {
 #if os(iOS)
-        // iOS needs the established QUIC protocol options when extracting a channel.
-        (group.parameters.copy().defaultProtocolStack.transportProtocol as? NWProtocolQUIC.Options) ?? quicOptions()
+        // iOS associates an extracted flow with the negotiated protocol stack.
+        let options = (group.parameters.copy().defaultProtocolStack.transportProtocol as? NWProtocolQUIC.Options) ?? quicOptions()
 #else
-        NWProtocolQUIC.Options()
+        let options = NWProtocolQUIC.Options()
 #endif
+        options.isDatagram = datagram
+        options.direction = direction
+        return group.extract(using: options)
+    }
+
+    private func streamIdentifier(_ connection: NWConnection) -> UInt64? {
+        (connection.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata)?.streamIdentifier
     }
 
     private func accept(_ stream: NWConnection) {
-        guard lifecycle != .closed, unclassified.count < 6 else { stream.cancel(); return }
-        let id = ObjectIdentifier(stream)
-        unclassified[id] = stream
+        guard phase == .opening || phase == .active else { stream.cancel(); return }
+        guard candidates.count < RecoveryStreams.receiveWindow else {
+            stream.cancel()
+            end(QUICError.channel)
+            return
+        }
+        let key = ObjectIdentifier(stream)
+        candidates[key] = stream
         stream.stateUpdateHandler = { [weak self, weak stream] state in
-            guard let self, let stream, self.unclassified[id] === stream else { return }
+            guard let self, let stream, self.candidates[key] === stream else { return }
             switch state {
             case .ready:
-                self.unclassified.removeValue(forKey: id)
-                let metadata = stream.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata
-                guard let streamID = metadata?.streamIdentifier else { stream.cancel(); return }
-                if self.host && streamID & 3 == 0 && self.channels.withLock({ $0.control == nil }) {
+                self.candidates[key] = nil
+                guard let id = self.streamIdentifier(stream) else { stream.cancel(); return }
+                switch id & 3 {
+                case 0 where self.role == .host && self.phase == .opening && self.controlStream == nil:
                     self.installControl(stream, outbound: false)
-                } else if !self.host && streamID & 3 == 3, let recovery = self.recoveryChannel {
-                    recovery.accept(stream)
-                } else {
+                case 3 where self.role == .viewer && self.phase == .active:
+                    self.recoveryStreams.receive(stream, queue: self.queue) { [weak self] in self?.recovery?($0) }
+                case 3 where self.role == .viewer:
+                    self.recoveryStreams.retire(stream)
+                default:
                     stream.cancel()
+                    self.end(QUICError.channel)
                 }
-            case .failed, .cancelled: self.unclassified.removeValue(forKey: id)
+            case .failed, .cancelled:
+                self.candidates[key] = nil
+                if self.role == .viewer, let id = self.streamIdentifier(stream), id & 3 == 3 {
+                    self.recoveryStreams.retire(stream)
+                }
             default: break
             }
         }
@@ -176,78 +243,101 @@ final class QUICLink: SessionConnection, @unchecked Sendable {
     }
 
     private func installControl(_ stream: NWConnection, outbound: Bool) {
-        let channel = QUICControlStream(stream, queue: queue, outbound: outbound, ready: { [weak self] in
-            guard let self else { return }
-            self.trace("control ready stream=\(String(describing: self.controlStreamID))")
-            self.channelReady(.control)
-        }, record: { [weak self] record in
-            self?.noteActivity()
-            self?.control?(record)
-        }, closed: { [weak self] error in self?.finish(self?.pinError ?? error) })
-        channels.withLock { $0.control = channel }
-        channel.start()
+        controlStream = stream
+        stream.stateUpdateHandler = { [weak self, weak stream] state in
+            guard let self, let stream else { return }
+            switch state {
+            case .ready where outbound && !self.controlReady:
+                guard self.streamIdentifier(stream) == 0 else { self.end(QUICError.channel); return }
+                // Submit the prefix before publishing readiness or accepting writes.
+                stream.send(content: Wire.controlPreface, completion: .contentProcessed { [weak self] error in
+                    guard let self else { return }
+                    if let error { self.transportFailed(error); return }
+                })
+                self.controlReady = true
+                self.activate()
+            case .failed(let error): self.transportFailed(error)
+            case .cancelled: self.transportFailed(QUICError.disconnected)
+            default: break
+            }
+        }
+        if outbound { stream.start(queue: queue) }
+        else {
+            let count = Wire.controlPreface.count
+            stream.receive(minimumIncompleteLength: count, maximumLength: count) { [weak self] bytes, _, fin, error in
+                guard let self, self.phase == .opening else { return }
+                guard bytes == Wire.controlPreface, error == nil, !fin else { self.end(error ?? QUICError.channel); return }
+                self.controlReady = true
+                self.activate()
+            }
+        }
     }
 
-    private func channelReady(_ channel: Channel) {
-        readyChannels.insert(channel)
-        guard lifecycle == .connecting, tlsReady, readyChannels.count == 2 else { return }
-        lifecycle = .ready
-        noteActivity()
-        channels.withLock { $0.control }?.receive()
+    private func activate() {
+        guard phase == .opening, transportReady, datagramReady, controlReady, let stream = controlStream else { return }
+        phase = .active
+        admissionDeadline?.cancel()
+        admissionDeadline = nil
+        readControl(stream)
         let callback = ready
         ready = nil
         callback?()
-        watchIdle()
     }
 
-    private func deliverDatagram(_ bytes: Data) {
-        guard lifecycle == .ready, (1...Wire.maximumDatagramBytes).contains(bytes.count) else { return }
-        let arrival = uptimeMicroseconds()
+    private func readControl(_ stream: NWConnection) {
+        stream.receive(minimumIncompleteLength: 1, maximumLength: Wire.maximumControlBytes + 5) {
+            [weak self, weak stream] bytes, _, fin, error in
+            guard let self, let stream, self.phase != .closed else { return }
+            do {
+                if let bytes {
+                    for record in try self.decoder.receive(bytes) { self.control?(record) }
+                }
+                if let error { self.transportFailed(error); return }
+                if fin {
+                    guard !self.decoder.hasPartialRecord else { throw Wire.Error.badLength }
+                    self.peerFinished = true
+                    if self.phase == .draining {
+                        if self.localFinished { self.end(nil) }
+                    } else if self.phase == .active {
+                        // Let the application consume the last records before closing its send direction.
+                        self.stop(gracefully: true)
+                    }
+                } else { self.readControl(stream) }
+            } catch { self.end(QUICError.controlIO("解码", nil, error)) }
+        }
+    }
+
+    private func receiveDatagram(_ bytes: Data) {
+        guard phase == .active, (1...Wire.maximumDatagramBytes).contains(bytes.count) else { return }
+        let now = uptimeMicroseconds()
         switch bytes.first.flatMap(Wire.DatagramKind.init(rawValue:)) {
         case .video, .videoParity:
-            guard !host, let fragment = try? Wire.Fragment(datagram: bytes) else { return }
-            lastReceive = arrival
-            video?(fragment, bytes.count, arrival)
-        case .audio where !host:
-            guard let packet = try? Wire.AudioPacket(datagram: bytes) else { return }
-            lastReceive = arrival
-            audio?(packet, arrival)
-        case .pointer where host:
-            guard let point = try? Wire.Pointer(datagram: bytes) else { return }
-            lastReceive = arrival
-            pointer?(point, arrival)
+            if role == .viewer, let fragment = try? Wire.Fragment(datagram: bytes) { video?(fragment, bytes.count, now) }
+        case .audio where role == .viewer:
+            if let packet = try? Wire.AudioPacket(datagram: bytes) { audio?(packet, now) }
+        case .pointer where role == .host:
+            if let point = try? Wire.Pointer(datagram: bytes) { pointer?(point, now) }
         default: break
         }
     }
 
-    private func noteActivity() { lastReceive = uptimeMicroseconds() }
-
-    private func watchIdle() {
-        queue.asyncAfter(deadline: .now() + .seconds(2)) { [weak self] in
-            guard let self, self.lifecycle == .ready else { return }
-            if uptimeMicroseconds() - self.lastReceive > 10_000_000 { self.finish(QUICError.idle) }
-            else { self.watchIdle() }
-        }
-    }
-
-    private func fail(_ error: Error) { queue.async { [weak self] in self?.finish(error) } }
-
-    private func finish(_ error: Error?) {
-        guard lifecycle != .closed else { return }
-        lifecycle = .closed
-        let open = channels.withLock { channels in
-            let open = channels
-            channels = Channels()
-            return open
-        }
-        open.control?.cancel()
-        open.datagrams?.cancel()
-        recoveryChannel?.cancel()
-        recoveryChannel = nil
-        for stream in unclassified.values { stream.cancel() }
-        unclassified.removeAll()
+    private func end(_ error: Error?) {
+        guard phase != .closed else { return }
+        phase = .closed
+        admissionDeadline?.cancel()
+        admissionDeadline = nil
+        drainDeadline?.cancel()
+        drainDeadline = nil
         group.newConnectionHandler = nil
         group.stateUpdateHandler = nil
+        group.setReceiveHandler(handler: nil)
+        controlStream?.stateUpdateHandler = nil
+        controlStream?.cancel()
+        controlStream = nil
+        for stream in candidates.values { stream.cancel() }
+        candidates.removeAll()
+        media.close()
+        recoveryStreams.close()
         group.cancel()
         let callback = closed
         ready = nil
@@ -260,8 +350,6 @@ final class QUICLink: SessionConnection, @unchecked Sendable {
         callback?(error)
     }
 
-    private func trace(_ message: @autoclosure () -> String) {
-        guard ProcessInfo.processInfo.environment["KRDESK_QUIC_TRACE"] == "1" else { return }
-        FileHandle.standardError.write(Data("[\(host ? "host" : "viewer")] \(message())\n".utf8))
-    }
+    // The TLS callback uses the same serial queue as the group state callback.
+    private final class PinCheck: @unchecked Sendable { var rejected = false }
 }

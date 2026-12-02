@@ -49,9 +49,11 @@ struct TransportProbe {
                     return
                 }
                 link?.send(.pong, clock)
-                guard clock.sequence == 17 else { return }
-                link?.sendAudio(Wire.AudioPacket(sequence: 19, pts: 100, payload: Data([1, 2])))
-                let frame = Wire.VideoFrame(ref: .init(generation: 1, sequence: 0), pts: 100, keyframe: true,
+                guard clock.sequence == 17 || (200..<224).contains(clock.sequence) else { return }
+                if clock.sequence == 17 {
+                    link?.sendAudio(Wire.AudioPacket(sequence: 19, pts: 100, payload: Data([1, 2])))
+                }
+                let frame = Wire.VideoFrame(ref: .init(generation: 1, sequence: clock.sequence), pts: 100, keyframe: true,
                                             payload: Data(repeating: 0xab, count: 180_000))
                 link?.sendRecovery(frame)
             }
@@ -108,13 +110,32 @@ struct TransportProbe {
         if load {
             try runLoad(receiver: receiver, viewer: link)
         }
-        try checkWrongPin(port: port)
+        try checkRecoveryCredit(link)
         let closed = DispatchSemaphore(value: 0)
         link.queue.async { link.closed = { _ in closed.signal() } }
         link.stop()
         guard closed.wait(timeout: .now() + 2) == .success else { throw QUICError.timeout }
+        try checkWrongPin(port: port)
         try checkReconnect(port: port, pin: discovered)
         listener.stop()
+    }
+
+    private static func checkRecoveryCredit(_ link: QUICLink) throws {
+        let received = DispatchSemaphore(value: 0)
+        let sequence = OSAllocatedUnfairLock(initialState: UInt32(0))
+        link.queue.async {
+            link.recovery = { frame in
+                sequence.withLock { $0 = frame.ref.sequence }
+                received.signal()
+            }
+        }
+        for expected: UInt32 in 200..<224 {
+            link.send(.ping, Wire.Clock(expected))
+            guard received.wait(timeout: .now() + 2) == .success, sequence.withLock({ $0 }) == expected else {
+                throw QUICError.channel
+            }
+        }
+        print("Verified 24 consecutive recovery streams beyond the initial QUIC stream limit.")
     }
 
     private static func checkReconnect(port: UInt16, pin: DevicePin) throws {
@@ -148,14 +169,14 @@ struct TransportProbe {
             defer { connection.stop() }
             guard reply.wait(timeout: .now() + 5) == .success, didReply.withLock({ $0 }) else { throw QUICError.channel }
             connection.send(.close, Wire.Empty())
-            connection.stop(after: 0.2)
+            connection.stop(gracefully: true)
             guard closed.wait(timeout: .now() + 2) == .success else { throw QUICError.timeout }
         }
         print("Verified 12 sequential reconnects on the same listener with stream 0, Hello/Welcome, authentication and Ping/Pong.")
     }
 
     private static func discoverFingerprint(port: UInt16) throws -> DevicePin {
-        let probe = try DeviceFingerprintProbe(host: "127.0.0.1", port: port)
+        let probe = try DirectQUICConnections().probe(host: "127.0.0.1", port: port)
         let result = OSAllocatedUnfairLock<Result<DevicePin, Error>?>(initialState: nil)
         let completed = DispatchSemaphore(value: 0)
         probe.start { value in

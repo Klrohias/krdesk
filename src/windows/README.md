@@ -1,10 +1,10 @@
 # krdesk for Windows
 
-krdesk is a WPF remote desktop application for Windows 10 22H2 and Windows 11 x64. The same app can host a session or view a Windows or macOS host. It uses the repository's `krdesk/1` protocol. The host captures its primary display up to 1920 × 1080. Video uses hardware H.264, with 30 and 60 fps and 0.5–50 Mbps available in the viewer. System audio uses stereo Opus, and input uses the protocol's absolute pointer and USB HID keyboard events.
+krdesk is a WPF remote desktop application for Windows 10 22H2 and Windows 11 x64. The same app can host a session or view a Windows or macOS host using `krdesk/1`. The host captures its primary display up to 1920 × 1080. Video uses hardware H.264, with 30 and 60 fps and 0.5–50 Mbps available in the viewer. System audio uses stereo Opus, and input uses the protocol's absolute pointer and USB HID keyboard events.
 
 ## Run
 
-1. Extract `krdesk-windows-x64.zip` and run `krdesk.exe`. The ZIP includes the .NET runtime and OpenSSL edition of MsQuic. Both PCs need a graphics driver with D3D11 video support. The Windows host needs a Media Foundation hardware H.264 encoder, and the Windows viewer needs a D3D11 hardware H.264 decoder. Windows N editions may need the Media Feature Pack. The app uses the default Windows audio endpoints.
+1. Extract `krdesk-windows-x64.zip` and run `krdesk.exe`. The ZIP includes the .NET runtime and the NuGet-provided OpenSSL MsQuic runtime. Both PCs need a graphics driver with D3D11 video support. The Windows host needs a Media Foundation hardware H.264 encoder, and the Windows viewer needs a D3D11 hardware H.264 decoder. Windows N editions may need the Media Feature Pack. The app uses the default Windows audio endpoints.
 2. On the host, select a code mode and click **开启接入**. The default port is UDP **47321**. Allow inbound traffic for the executable and chosen UDP port on the network profile you intend to use. The viewer must be able to reach the host directly over UDP.
 3. On the viewer, enter the host IP or DNS name, UDP port and access code. For a new device, compare the full SHA-256 fingerprint with **查看本机设备指纹** on the host before confirming. If a remembered fingerprint changes, verify the change with the host and use **忘记设备** before reconnecting. The host rotates the temporary code after each accepted session.
 4. Click the video to send input. **应用画质** changes bitrate and frame rate during the session. **全屏** or F11 toggles full screen. **断开** ends the viewer session. The host can end the session independently with **断开会话** or close the listener with **停止接入**.
@@ -22,7 +22,9 @@ dotnet run --project src/windows/Checks -- --protocol-only --media --desktop
 pwsh -File src/windows/publish.ps1
 ```
 
-The script creates `dist/krdesk-windows-x64.zip`. The core checks read the shared wire fixtures. The network checks bind to IPv4 and IPv6 loopback by default. `--bind <local-ip>` selects a specific local address. `--load` exercises the real transport with synthetic 60 fps / 50 Mbps video. The hardware checks use synthetic H.264 and the current desktop. `--protocol-only --session <local-ip>` briefly opens a local test window and uses the production host and viewer, including hardware presentation and a live settings change. That test sends video only to the specified address on the same machine. `--probe <host> [port]` displays the certificate fingerprint. `--viewer <host> <port>` reads a code from standard input and checks presentation and RTT using the pin already trusted by the WPF app. [Wire protocol](../../docs/protocol/krdesk-1.md)
+The script creates `dist/krdesk-windows-x64.zip`. `Meziantou.Framework.MsQuic` supplies the managed QUIC API. The self-contained ZIP uses the OpenSSL backend from `Microsoft.Native.Quic.MsQuic.OpenSSL` to support TLS 1.3 on Windows 10 and 11. Use the self-contained build when testing Windows 10.
+
+The core checks read the shared wire fixtures. The network checks bind to IPv4 and IPv6 loopback by default. `--bind <local-ip>` selects a specific local address. `--load` exercises the transport with synthetic 60 fps / 50 Mbps video. The hardware checks use synthetic H.264 and the current desktop. `--protocol-only --session <local-ip>` briefly opens a local test window and uses the production host and viewer, including hardware presentation and a live settings change. That test sends video only to the specified address on the same machine. `--probe <host> [port]` displays the certificate fingerprint. `--viewer <host> <port>` reads a code from standard input and checks presentation and RTT using the pin already trusted by the WPF app. [Wire protocol](../../docs/protocol/krdesk-1.md)
 
 ## Device acceptance
 

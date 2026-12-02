@@ -1,10 +1,8 @@
 import Foundation
 import KRDeskCore
 
-/// Application channels over a verified transport. Access callbacks on `queue` after starting.
 protocol SessionConnection: AnyObject, Sendable {
     var queue: DispatchQueue { get }
-    /// Stable across attempts from the same source. Used by host access-code throttling.
     var admissionSource: String { get }
     var ready: (() -> Void)? { get set }
     var control: ((Wire.Control) -> Void)? { get set }
@@ -15,7 +13,7 @@ protocol SessionConnection: AnyObject, Sendable {
     var closed: ((Error?) -> Void)? { get set }
 
     func start()
-    func stop(after seconds: Double)
+    func stop(gracefully: Bool)
     func send<T: Wire.ControlPayload>(_ type: Wire.Message, _ value: T)
     func sendVideo(_ frame: Wire.VideoFrame, fec: Bool, rejected: @escaping @Sendable () -> Void) -> Bool
     func sendAudio(_ audio: Wire.AudioPacket)
@@ -25,7 +23,7 @@ protocol SessionConnection: AnyObject, Sendable {
 }
 
 extension SessionConnection {
-    func stop() { stop(after: 0) }
+    func stop() { stop(gracefully: false) }
 }
 
 protocol DeviceIdentityProbe: AnyObject {

@@ -3,6 +3,8 @@ import KRDeskCore
 import VideoToolbox
 
 final class ViewerSession: @unchecked Sendable {
+    private static let videoStallTimeout: UInt64 = 1_500_000
+
     private let link: any SessionConnection
     private var code: String?
     private let settings: Wire.Settings
@@ -27,8 +29,9 @@ final class ViewerSession: @unchecked Sendable {
     private var pendingRecovery: Wire.VideoFrame?
     private var expected: UInt32?
     private var latestSubmitted: UInt32?
-    private var awaitingRecovery = false
-    private var recoverySequence: UInt32?
+    private var needsRecovery = false
+    private var recoveryDecode: (sequence: UInt32, deadline: UInt64)?
+    private var videoProgressDeadline: UInt64?
     private var lastPresented: UInt32?
     private var keyframeRequest: UInt64 = 0
     private var shown = 0
@@ -147,7 +150,7 @@ final class ViewerSession: @unchecked Sendable {
     func pointer(_ pointer: Wire.Pointer) { link.sendPointer(pointer) }
     func stop() {
         link.send(.close, Wire.Empty())
-        link.stop(after: 0.2)
+        link.stop(gracefully: true)
         link.queue.async { [self] in cleanUp() }
     }
     func setMuted(_ muted: Bool) {
@@ -168,8 +171,10 @@ final class ViewerSession: @unchecked Sendable {
         expected = nil
         latestSubmitted = nil
         lastPresented = nil
-        awaitingRecovery = false
-        recoverySequence = nil
+        needsRecovery = true
+        recoveryDecode = nil
+        keyframeRequest = uptimeMicroseconds()
+        videoProgressDeadline = keyframeRequest + Self.videoStallTimeout
     }
 
     private func receiveAudio(_ packet: Wire.AudioPacket, arrival: UInt64) {
@@ -189,6 +194,7 @@ final class ViewerSession: @unchecked Sendable {
     private func receiveVideoShard(_ fragment: Wire.Fragment, size: Int, arrival: UInt64) {
         guard stage == .active, fragment.ref.generation == config?.generation, !fragment.parity || fec else { return }
         if let latestSubmitted, Int32(bitPattern: fragment.ref.sequence &- latestSubmitted) <= 0 { return }
+        if videoProgressDeadline == nil { videoProgressDeadline = arrival + Self.videoStallTimeout }
         receivedBytes += size
         if let frame = try? reassembly.receive(fragment, now: arrival) { receiveVideo(frame, arrival: arrival) }
     }
@@ -207,17 +213,17 @@ final class ViewerSession: @unchecked Sendable {
         if let latestSubmitted, Int32(bitPattern: frame.ref.sequence &- latestSubmitted) <= 0 { return }
         readyFrames.removeAll()
         expected = nil
-        awaitingRecovery = true
-        recoverySequence = frame.ref.sequence
-        submit(frame, reliable: true)
+        let now = uptimeMicroseconds()
+        recoveryDecode = (frame.ref.sequence, now + 700_000)
+        submit(frame, arrival: now, reliable: true)
     }
 
     private func receiveVideo(_ frame: Wire.VideoFrame, arrival: UInt64) {
-        guard !awaitingRecovery else { return }
         if frame.keyframe && (expected == nil || frame.ref.sequence != expected) {
             readyFrames.removeAll()
             expected = frame.ref.sequence &+ 1
-            submit(frame, reliable: false)
+            needsRecovery = false
+            submit(frame, arrival: arrival, reliable: false)
         } else if let expected, frame.ref.sequence &- expected < 8 {
             readyFrames[frame.ref.sequence] = (frame, arrival)
             drain()
@@ -227,31 +233,33 @@ final class ViewerSession: @unchecked Sendable {
     }
 
     private func drain() {
-        while let sequence = expected, let (frame, _) = readyFrames.removeValue(forKey: sequence) {
+        while let sequence = expected, let (frame, arrival) = readyFrames.removeValue(forKey: sequence) {
             expected = sequence &+ 1
-            submit(frame, reliable: false)
+            submit(frame, arrival: arrival, reliable: false)
         }
     }
 
-    private func submit(_ frame: Wire.VideoFrame, reliable: Bool) {
+    private func submit(_ frame: Wire.VideoFrame, arrival: UInt64, reliable: Bool) {
+        guard let decoder else { return }
         latestSubmitted = frame.ref.sequence
-        decoder?.decode(frame) { [weak self] image in
-            guard let self, self.stage == .active, self.config?.generation == frame.ref.generation else { return }
+        clock.observeVideo(pts: frame.pts, arrival: arrival)
+        let accepted = decoder.decode(frame) { [weak self, weak decoder] image in
+            guard let self, self.stage == .active, self.decoder === decoder,
+                  self.config?.generation == frame.ref.generation else { return }
+            if reliable {
+                guard self.recoveryDecode?.sequence == frame.ref.sequence else { return }
+                self.recoveryDecode = nil
+            }
             guard let image else {
-                if reliable && self.recoverySequence == frame.ref.sequence {
-                    self.awaitingRecovery = false
-                    self.recoverySequence = nil
-                }
                 self.requestRecovery(now: uptimeMicroseconds())
                 return
             }
-            if reliable, self.recoverySequence == frame.ref.sequence {
-                self.awaitingRecovery = false
-                self.recoverySequence = nil
-                self.expected = frame.ref.sequence &+ 1
-                self.link.send(.keyframeAck, frame.ref)
-            }
             self.schedule(image, frame: frame)
+        }
+        if reliable, accepted {
+            needsRecovery = false
+            expected = frame.ref.sequence &+ 1
+            link.send(.keyframeAck, frame.ref)
         }
     }
 
@@ -266,19 +274,26 @@ final class ViewerSession: @unchecked Sendable {
             guard self.stage == .active, self.config?.generation == frame.ref.generation else { return }
             if let last = self.lastPresented, Int32(bitPattern: frame.ref.sequence &- last) <= 0 { return }
             self.lastPresented = frame.ref.sequence
+            if self.videoProgressDeadline != nil {
+                self.videoProgressDeadline = uptimeMicroseconds() + Self.videoStallTimeout
+            }
             self.shown += 1
             self.render?(image)
         }
     }
 
     private func requestRecovery(now: UInt64) {
-        if awaitingRecovery { return }
+        if recoveryDecode != nil { return }
         expected = nil
         readyFrames.removeAll()
-        if now - keyframeRequest >= 200_000 {
-            keyframeRequest = now
-            link.send(.keyframeRequest, Wire.Empty())
-        }
+        needsRecovery = true
+        retryRecovery(now: now)
+    }
+
+    private func retryRecovery(now: UInt64) {
+        guard needsRecovery, recoveryDecode == nil, now - keyframeRequest >= 500_000 else { return }
+        keyframeRequest = now
+        link.send(.keyframeRequest, Wire.Empty())
     }
 
     private func installTimer(statistics: @escaping (String) -> Void) {
@@ -289,7 +304,19 @@ final class ViewerSession: @unchecked Sendable {
             guard let self, self.stage == .active else { return }
             let now = uptimeMicroseconds()
             self.reassembly.purge(now: now)
+            if let recoveryDecode = self.recoveryDecode, now >= recoveryDecode.deadline, let config = self.config {
+                self.recoveryDecode = nil
+                do { self.decoder = try VideoDecoder(config: config, queue: self.link.queue) }
+                catch { self.problem?(error) }
+                self.requestRecovery(now: now)
+            }
             if let arrival = self.readyFrames.values.map(\.1).min(), now - arrival > 55_000 { self.requestRecovery(now: now) }
+            if let deadline = self.videoProgressDeadline, now >= deadline, self.recoveryDecode == nil {
+                // Once probed, an idle desktop stays idle until video datagrams resume.
+                self.videoProgressDeadline = nil
+                self.requestRecovery(now: now)
+            }
+            self.retryRecovery(now: now)
             if now - self.lastPing > 2_000_000 {
                 self.lastPing = now
                 self.pingSequence &+= 1

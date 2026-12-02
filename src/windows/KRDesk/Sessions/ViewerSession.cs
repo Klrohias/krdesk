@@ -40,7 +40,8 @@ internal sealed class ViewerSession
             var control = await connection.Control(token);
             control.Send(Message.Hello, new Proto.Hello
             {
-                Codecs = { Wire.H264 }, Settings = ControlPayload.EncodeSettings(settings), Features = { Wire.Xor }
+                Codecs = { Wire.H264 }, Settings = ControlPayload.EncodeSettings(settings),
+                Features = { Wire.Xor, "recovery-followup" }
             });
             var record = await control.Records.ReadAsync(token);
             if (record.Type == Message.AuthResult)

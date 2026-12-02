@@ -3,9 +3,10 @@ import UIKit
 
 struct RemoteKeyboard: UIViewRepresentable {
     let client: ClientController
+    let close: () -> Void
 
-    func makeUIView(context: Context) -> RemoteTextView { RemoteTextView(client: client) }
-    func updateUIView(_ view: RemoteTextView, context: Context) {}
+    func makeUIView(context: Context) -> RemoteTextView { RemoteTextView(client: client, close: close) }
+    func updateUIView(_ view: RemoteTextView, context: Context) { view.close = close }
 
     static func dismantleUIView(_ view: RemoteTextView, coordinator: ()) {
         view.dismissKeyboard()
@@ -17,9 +18,11 @@ final class RemoteTextView: UITextView, UITextViewDelegate {
     private let placeholder = "\u{200B}"
     private var dismissing = false
     private var updatingComposition = false
+    var close: () -> Void
 
-    init(client: ClientController) {
+    init(client: ClientController, close: @escaping () -> Void) {
         self.client = client
+        self.close = close
         super.init(frame: .zero, textContainer: nil)
         backgroundColor = .clear
         textColor = .clear
@@ -72,6 +75,14 @@ final class RemoteTextView: UITextView, UITextViewDelegate {
 
     func textViewDidChange(_ textView: UITextView) { sendCommittedText() }
 
+    func textViewDidEndEditing(_ textView: UITextView) {
+        guard !dismissing else { return }
+        Task { @MainActor [weak self] in
+            guard let self, !self.dismissing, !self.isFirstResponder else { return }
+            self.close()
+        }
+    }
+
     private func sendCommittedText() {
         guard !dismissing, !updatingComposition, markedTextRange == nil,
               let text, text != placeholder else { return }
@@ -91,5 +102,11 @@ extension ClientController {
     func tapKey(_ usage: UInt16) {
         input(.init(.key, key: usage, down: true))
         input(.init(.key, key: usage, down: false))
+    }
+
+    func keyStroke(_ usage: UInt16, modifiers: [UInt16]) {
+        for modifier in modifiers { input(.init(.key, key: modifier, down: true)) }
+        tapKey(usage)
+        for modifier in modifiers.reversed() { input(.init(.key, key: modifier, down: false)) }
     }
 }

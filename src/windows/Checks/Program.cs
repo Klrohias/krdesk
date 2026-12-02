@@ -198,15 +198,9 @@ static async Task Loopback(IPAddress address, bool load)
         }
         catch (IOException error) when (error.Message.Contains("指纹")) { }
         await using var viewer = await QuicLink.Connect(endpoint, probe, token);
-        QuicLink host;
-        IControlChannel hostControl;
-        while (true)
-        {
-            host = await accepted.Reader.ReadAsync(token);
-            try { hostControl = await host.Control(token); break; }
-            catch (IOException) { }
-        }
+        await using var host = await ReadReadyHost(accepted.Reader, token);
         await host.WaitReady(token);
+        var hostControl = await host.Control(token);
         Verify(host.DatagramLimit >= Wire.MinVideoDatagram && viewer.DatagramLimit >= Wire.MinVideoDatagram,
             "DATAGRAM capacity is initialized by handshake completion");
         var viewerControl = await viewer.Control(token);
@@ -232,10 +226,29 @@ static async Task Loopback(IPAddress address, bool load)
         viewerControl.Send(Message.KeyframeAck, frame.Ref);
         Verify((await hostControl.Records.ReadAsync(token)).Read<FrameRef>() == frame.Ref, "Recovery ACK");
         host.CancelRecovery();
+        for (uint sequence = 1; sequence <= 24; sequence++)
+        {
+            var next = frame with { Ref = new FrameRef(1, sequence) };
+            host.SendRecovery(next);
+            Verify((await viewer.Recoveries.ReadAsync(token)).Ref == next.Ref, "Recovery stream credit");
+            viewerControl.Send(Message.KeyframeAck, next.Ref);
+            Verify((await hostControl.Records.ReadAsync(token)).Read<FrameRef>() == next.Ref, "Control during repeated recovery");
+            host.CancelRecovery();
+        }
         if (load) await Load(host, viewer, token);
         Console.WriteLine($"PASS {address} TLS pin and probe, control stream, bidirectional DATAGRAM and recovery");
     }
     finally { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); }
+}
+
+static async Task<QuicLink> ReadReadyHost(System.Threading.Channels.ChannelReader<QuicLink> links, CancellationToken token)
+{
+    while (true)
+    {
+        var link = await links.ReadAsync(token);
+        try { await link.WaitReady(token); return link; }
+        catch (IOException) { await link.DisposeAsync(); }
+    }
 }
 
 static async Task Load(QuicLink host, QuicLink viewer, CancellationToken token)

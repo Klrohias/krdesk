@@ -8,11 +8,13 @@ final class HostSession {
     private weak var host: HostController?
     private var stage = Stage.hello
     private var capture: DesktopCapture?
+    private var pendingCaptureAck: Wire.FrameRef?
     private var injector: InputInjector?
     private var codec = Wire.Codec.h264
     private var settings = Wire.Settings.initial
     private var fec = false
     private var textInput = false
+    private var recoveryFollowup = false
     private var updating = false
 
     private enum Stage { case hello, code, active, closed }
@@ -54,17 +56,17 @@ final class HostSession {
 
     func desktopUnavailable() {
         link.send(.status, Wire.Status(.unavailable))
-        terminate(delay: 0.25)
+        terminate(gracefully: true)
     }
 
-    func terminate(error: Error? = nil, delay: Double = 0) {
+    func terminate(error: Error? = nil, gracefully: Bool = false) {
         guard stage != .closed else { return }
         stage = .closed
         injector?.releaseAll()
         injector = nil
         capture?.stop()
         capture = nil
-        link.stop(after: delay)
+        link.stop(gracefully: gracefully)
         host?.ended(id, error: error)
     }
 
@@ -77,22 +79,24 @@ final class HostSession {
                 let requested = try hello.requestedSettings()
                 guard requested.supportedByMac, let codec = host.negotiate(hello) else {
                     link.send(.authResult, Wire.Reply(requested.supportedByMac ? .unsupported : .invalidSettings))
-                    terminate(delay: 0.25)
+                    terminate(gracefully: true)
                     return
                 }
                 self.codec = codec
                 settings = requested
                 fec = hello.features.contains("xor8")
                 textInput = hello.features.contains("text-input")
+                recoveryFollowup = hello.features.contains("recovery-followup")
                 var features = fec ? ["xor8"] : []
                 if textInput { features.append("text-input") }
+                if recoveryFollowup { features.append("recovery-followup") }
                 stage = .code
                 link.send(.welcome, Wire.Welcome(codec: codec, desktop: host.desktop, features: features))
             case (.code, .authenticate):
                 let auth = try message.decode(Wire.Authentication.self)
                 let result = host.admit(auth.code, from: address, for: id)
                 link.send(.authResult, Wire.Reply(result, settings: result == .accepted ? settings : nil))
-                guard result == .accepted else { terminate(delay: 0.25); return }
+                guard result == .accepted else { terminate(gracefully: true); return }
                 stage = .active
                 startCapture()
             case (.active, .settings):
@@ -101,7 +105,9 @@ final class HostSession {
                 _ = try message.decode(Wire.Empty.self)
                 capture?.requestKeyframe()
             case (.active, .keyframeAck):
-                capture?.acknowledge(try message.decode(Wire.FrameRef.self))
+                let ref = try message.decode(Wire.FrameRef.self)
+                if let capture { capture.acknowledge(ref) }
+                else { pendingCaptureAck = ref }
             case (.active, .input):
                 guard message.body.count <= 1024 else { throw Wire.Error.badLength }
                 let input = try message.decode(Wire.Input.self)
@@ -123,21 +129,28 @@ final class HostSession {
         let settings = settings
         let link = link
         let fec = fec
+        let recoveryFollowup = recoveryFollowup
         Task { [weak self] in
             do {
-                let capture = try await DesktopCapture.start(link: link, codec: codec, settings: settings, fec: fec) {
+                let capture = try await DesktopCapture.start(link: link, codec: codec, settings: settings,
+                                                             fec: fec, recoveryFollowup: recoveryFollowup) {
                     [weak self] error in
                     DispatchQueue.main.async {
                         self?.link.send(.status, Wire.Status(.unavailable))
-                        self?.terminate(error: error, delay: 0.25)
+                        self?.terminate(error: error, gracefully: true)
                     }
                 }
                 guard let self, self.stage == .active, self.host?.desktop == .available else { capture.stop(); return }
                 self.capture = capture
+                // Capture can send its first frame before startCapture returns.
+                if let ref = self.pendingCaptureAck {
+                    self.pendingCaptureAck = nil
+                    capture.acknowledge(ref)
+                }
                 self.injector = InputInjector(display: capture.displayID)
             } catch {
                 self?.link.send(.status, Wire.Status(.unavailable))
-                self?.terminate(error: error, delay: 0.25)
+                self?.terminate(error: error, gracefully: true)
             }
         }
     }

@@ -6,142 +6,135 @@ struct DesktopView: View {
     let close: () -> Void
 
     @Environment(\.scenePhase) private var scenePhase
-    @State private var showingKeyboard = false
+    @AppStorage("iosRemoteInputMode") private var mode = DesktopInputMode.touch
+    @AppStorage("iosRemoteKeyboardMode") private var preferredKeyboard = DesktopKeyboardMode.ime
+    @AppStorage("iosRemoteMenuOnRight") private var onRight = true
+    @AppStorage("iosRemoteMenuHeight") private var ballHeight = 0.45
+    @State private var drawerOpen = false
+    @State private var keyboard: DesktopKeyboardMode?
     @State private var showingQuality = false
+    @State private var zoomReset = 0
+    @State private var zoomed = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            controls
-            ZStack {
-                Color.black
-                DesktopCanvas(client: client, configuration: client.configuration)
-                if client.configuration == nil {
-                    VStack(spacing: 12) {
-                        if client.canShowViewer { ProgressView().tint(.white) }
-                        Text(client.error.isEmpty ? client.status : client.error)
+        GeometryReader { layout in
+            VStack(spacing: 0) {
+                ZStack {
+                    Color.black
+                    DesktopCanvas(client: client, configuration: client.configuration, mode: mode,
+                                  inputEnabled: scenePhase == .active && client.canInput && !drawerOpen && !showingQuality,
+                                  zoomReset: zoomReset, zoomChanged: { zoomed = $0 })
+                        .accessibilityIdentifier("remote-desktop")
+                    if client.configuration == nil {
+                        VStack(spacing: 12) {
+                            if client.canShowViewer { ProgressView().tint(.white) }
+                            Text(client.error.isEmpty ? client.status : client.error)
+                        }
+                        .padding(.horizontal, 18)
+                        .allowsHitTesting(false)
+                    } else if !client.error.isEmpty, !drawerOpen, keyboard == nil, !showingQuality {
+                        Text(client.error)
+                            .font(.caption)
+                            .padding(8)
+                            .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 8))
+                            .frame(maxHeight: .infinity, alignment: .bottom)
+                            .padding(.bottom, 8)
+                            .allowsHitTesting(false)
                     }
-                    .padding()
-                    .allowsHitTesting(false)
+                    menu
                 }
-            }
-            .background(alignment: .bottomLeading) {
-                if showingKeyboard, client.canInput, client.supportsTextInput {
-                    RemoteKeyboard(client: client)
-                        .frame(width: 1, height: 1)
-                        .accessibilityHidden(true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+                if let keyboard {
+                    KeyboardDock(client: client, mode: keyboard, availableHeight: layout.size.height,
+                                 choose: chooseKeyboard, close: { chooseKeyboard(nil) })
                 }
-            }
-            if showingKeyboard {
-                keyboardControls
-            } else if !client.error.isEmpty, client.configuration != nil {
-                Text(client.error)
-                    .font(.caption)
-                    .padding(8)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .foregroundStyle(.white)
         .background { Color.black.ignoresSafeArea() }
-        .sheet(isPresented: $showingQuality) {
-            NavigationStack {
-                Form {
-                    StreamOptions(client: client)
-                    if let active = client.active {
-                        LabeledContent("当前画质", value: String(format: "%g Mbps · %d fps",
-                                                                 Double(active.bitrate) / 1_000_000, active.fps))
-                    }
-                    if !client.error.isEmpty {
-                        Text(client.error).foregroundStyle(.red)
-                    }
-                }
-                .navigationTitle("远程画质")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("完成") { showingQuality = false }
-                    }
-                }
-            }
-            .presentationDetents([.medium, .large])
-        }
+        .environment(\.colorScheme, .dark)
+        .sheet(isPresented: $showingQuality) { quality }
         .onChange(of: client.canShowViewer, initial: true) { _, connected in
             if !connected { close() }
         }
+        .onChange(of: client.canInput) { _, ready in
+            if !ready { chooseKeyboard(nil) }
+        }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { showingKeyboard = false }
+            if phase != .active { chooseKeyboard(nil) }
         }
     }
 
-    private var controls: some View {
-        HStack(spacing: 4) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(client.target?.address ?? "远程桌面")
-                    .font(.subheadline.weight(.semibold))
-                Text(client.status)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+    private var menu: some View {
+        GeometryReader { geometry in
+            if drawerOpen {
+                Color.black.opacity(0.52)
+                    .onTapGesture { setDrawer(false) }
+                    .accessibilityLabel("关闭远程菜单")
+                    .accessibilityAddTraits(.isButton)
+                    .transition(.opacity)
+                DesktopDrawer(client: client, mode: mode, zoomed: zoomed, close: { setDrawer(false) },
+                              chooseMode: chooseMode, openKeyboard: openKeyboard,
+                              openQuality: { setDrawer(false); showingQuality = true }, resetZoom: resetZoom,
+                              disconnect: close)
+                    .frame(width: min(326, max(0, geometry.size.width - 30)))
+                    .frame(maxHeight: .infinity)
+                    .transition(.move(edge: onRight ? .trailing : .leading).combined(with: .opacity))
+                    .frame(maxWidth: .infinity, alignment: onRight ? .trailing : .leading)
+            } else if keyboard == nil && !showingQuality {
+                FloatingDesktopMenu(onRight: $onRight, fraction: $ballHeight, area: geometry.size) { setDrawer(true) }
             }
-            .lineLimit(1)
-            Spacer(minLength: 0)
-            tool("键盘", icon: showingKeyboard ? "keyboard.chevron.compact.down" : "keyboard") {
-                showingKeyboard.toggle()
-            }
-            .disabled(!client.canInput)
-            tool(client.muted ? "恢复远程声音" : "静音",
-                 icon: client.muted ? "speaker.slash" : "speaker.wave.2") {
-                client.muted.toggle()
-            }
-            tool("远程画质", icon: "slider.horizontal.3") {
-                showingKeyboard = false
-                showingQuality = true
-            }
-            .disabled(client.active == nil)
-            tool("断开连接", icon: "xmark.circle.fill", action: close)
-                .foregroundStyle(.red)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 4)
-        .background(.white.opacity(0.10))
-        .environment(\.colorScheme, .dark)
     }
 
-    private var keyboardControls: some View {
-        VStack(spacing: 0) {
-            if !client.supportsTextInput {
-                Text("被控端未启用文本输入")
-                    .font(.caption)
-                    .padding(.top, 6)
-            }
-            ScrollView(.horizontal) {
-                HStack(spacing: 8) {
-                    key("Esc", usage: 41)
-                    key("Tab", usage: 43)
-                    key("⌫", usage: 42)
-                    key("Return", usage: 40)
-                    key("←", usage: 80)
-                    key("↑", usage: 82)
-                    key("↓", usage: 81)
-                    key("→", usage: 79)
+    private var quality: some View {
+        NavigationStack {
+            Form {
+                StreamOptions(client: client)
+                if let active = client.active {
+                    LabeledContent("当前画质", value: String(format: "%g Mbps · %d fps", Double(active.bitrate) / 1_000_000, active.fps))
                 }
-                .buttonStyle(.bordered)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                if !client.error.isEmpty { Text(client.error).foregroundStyle(.red) }
             }
-            .scrollIndicators(.hidden)
+            .navigationTitle("远程画质")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { showingQuality = false } }
+            }
         }
-        .background(.white.opacity(0.10))
-        .environment(\.colorScheme, .dark)
+        .presentationDetents([.medium, .large])
     }
 
-    private func tool(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon).frame(width: 40, height: 44)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title)
+    private func setDrawer(_ open: Bool) {
+        if open { client.input(.init(.releaseAll)) }
+        withAnimation(.easeInOut(duration: 0.2)) { drawerOpen = open }
     }
 
-    private func key(_ title: String, usage: UInt16) -> some View {
-        Button(title) { client.tapKey(usage) }
+    private func chooseMode(_ value: DesktopInputMode) {
+        guard mode != value else { return }
+        client.input(.init(.releaseAll))
+        mode = value
+        zoomed = false
+    }
+
+    private func openKeyboard() {
+        setDrawer(false)
+        chooseKeyboard(client.supportsTextInput ? preferredKeyboard : .standard, remember: false)
+    }
+
+    private func chooseKeyboard(_ value: DesktopKeyboardMode?) { chooseKeyboard(value, remember: true) }
+
+    private func chooseKeyboard(_ value: DesktopKeyboardMode?, remember: Bool) {
+        guard keyboard != value else { return }
+        client.input(.init(.releaseAll))
+        if remember, let value { preferredKeyboard = value }
+        keyboard = value
+    }
+
+    private func resetZoom() {
+        zoomReset &+= 1
+        zoomed = false
+        setDrawer(false)
     }
 }

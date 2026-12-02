@@ -3,7 +3,7 @@ import KRDeskCore
 
 enum QUICError: LocalizedError {
     case identity, deviceChanged, channel, datagrams, timeout, disconnected, backpressure
-    case setup(String, Error?), controlIO(String, Wire.Message?, Error), idle
+    case setup(String, Error?), controlIO(String, Wire.Message?, Error)
 
     var errorDescription: String? {
         switch self {
@@ -14,11 +14,8 @@ enum QUICError: LocalizedError {
         case .timeout: "连接超时。"
         case .disconnected: "远程会话已结束。"
         case .backpressure: "远程控制连接拥塞。"
-        case .setup(let stage, let cause):
-            cause.map { "\(stage)失败（\($0.localizedDescription)）。" } ?? "等待\(stage)超时。"
-        case .controlIO(let operation, let message, let cause):
-            "控制流\(operation)失败\(message.map { "（\($0)）" } ?? "")。\(cause.localizedDescription)"
-        case .idle: "会话已超过 10 秒未收到对端数据。"
+        case .setup(let stage, let cause): cause.map { "\(stage)失败（\($0.localizedDescription)）。" } ?? "等待\(stage)超时。"
+        case .controlIO(let operation, let message, let cause): "控制流\(operation)失败\(message.map { "（\($0)）" } ?? "").\(cause.localizedDescription)"
         }
     }
 }

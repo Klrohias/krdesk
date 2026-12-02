@@ -14,6 +14,7 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="KRDesk.Checks" />
+    <PackageReference Include="Meziantou.Framework.MsQuic" Version="1.0.0" />
     <PackageDownload Include="Microsoft.Native.Quic.MsQuic.OpenSSL" Version="[2.5.12]" />
     <PackageReference Include="Google.Protobuf" Version="3.36.2" />
     <PackageReference Include="Grpc.Tools" Version="2.85.0" PrivateAssets="all" />
@@ -22,8 +23,8 @@
     <PackageReference Include="Concentus" Version="2.2.2" />
     <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
     <PackageReference Include="Vortice.MediaFoundation" Version="3.8.3" />
-    <None Include="$(NuGetPackageRoot)/microsoft.native.quic.msquic.openssl/2.5.12/build/native/bin/x64/msquic.dll"
-          Link="krdesk-msquic.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="$(NuGetPackageRoot)/meziantou.framework.msquic/1.0.0/LICENSE.txt"
+          Link="licenses/Meziantou.Framework.MsQuic-LICENSE.txt" CopyToPublishDirectory="PreserveNewest" />
     <None Include="$(NuGetPackageRoot)/microsoft.native.quic.msquic.openssl/2.5.12/LICENSE"
           Link="licenses/MsQuic-LICENSE.txt" CopyToPublishDirectory="PreserveNewest" />
     <None Include="$(NuGetPackageRoot)/microsoft.native.quic.msquic.openssl/2.5.12/THIRD-PARTY-NOTICES"
@@ -31,4 +32,18 @@
     <None Include="$(NuGetPackageRoot)/concentus/2.2.2/LICENSE" Link="licenses/Concentus-LICENSE.txt" CopyToPublishDirectory="PreserveNewest" />
     <None Include="../licenses/*.txt" Link="licenses/%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
+  <!-- Use the OpenSSL runtime on both Windows 10 and 11. Replace the SDK's
+       Schannel asset at publish time so exactly one msquic.dll is deployed. -->
+  <PropertyGroup>
+    <QuicRuntime>$(NuGetPackageRoot)/microsoft.native.quic.msquic.openssl/2.5.12/build/native/bin/x64/msquic.dll</QuicRuntime>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(SelfContained)' != 'true'">
+    <None Include="$(QuicRuntime)" Link="msquic.dll" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="PublishQuicRuntime" AfterTargets="ComputeFilesToPublish" BeforeTargets="_HandleFileConflictsForPublish">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(ResolvedFileToPublish.RelativePath)' == 'msquic.dll'" />
+      <ResolvedFileToPublish Include="$(QuicRuntime)" RelativePath="msquic.dll" CopyToPublishDirectory="IfDifferent" />
+    </ItemGroup>
+  </Target>
 </Project>

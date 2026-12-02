@@ -9,19 +9,33 @@ enum AudioError: LocalizedError {
 }
 
 final class PlaybackClock {
+    private static let playoutDelay: Int64 = 45_000
     private var offset: Int64?
     private var lastAudioPTS: UInt64?
+    private var lastAudioArrival: UInt64?
+
+    func observeVideo(pts: UInt64, arrival: UInt64) {
+        guard pts < UInt64(Int64.max / 2) else { return }
+        if let lastAudioArrival, arrival <= lastAudioArrival + 500_000 { return }
+        let observed = Int64(arrival) - Int64(pts) + Self.playoutDelay
+        guard let offset, (0...100_000).contains(observed - offset) else {
+            // With no audio to follow, track shifts in video arrival time directly.
+            offset = observed
+            return
+        }
+        self.offset = min(observed, offset + 100)
+    }
 
     func dueTime(for pts: UInt64, received: UInt64, observeAudio: Bool = false) -> UInt64? {
         guard pts < UInt64(Int64.max / 2) else { return nil }
         let local = Int64(received)
         let remote = Int64(pts)
-        let delay: Int64 = 45_000
-        let observed = local - remote + delay
+        let observed = local - remote + Self.playoutDelay
         if offset == nil { offset = observed }
         guard var offset else { return nil }
         if observeAudio, lastAudioPTS.map({ pts > $0 }) ?? true {
             lastAudioPTS = pts
+            lastAudioArrival = received
             let error = observed - offset
             // Slew the shared clock so device clock drift never adds an unbounded buffer.
             offset += max(-150, min(100, error / 32))

@@ -11,6 +11,7 @@ namespace KRDesk.Sessions;
 
 internal sealed class HostVideo(ISessionConnection link, IControlChannel control, Settings initial, bool fec) : IDisposable
 {
+    private const ulong RecoveryTimeout = 850_000;
     private readonly Channel<(Settings Value, TaskCompletionSource<Proto.Reply> Completion)> updates = Channel.CreateBounded<(Settings, TaskCompletionSource<Proto.Reply>)>(1);
     private readonly Lock recoveryState = new();
     private InputInjector? injector;
@@ -38,11 +39,9 @@ internal sealed class HostVideo(ISessionConnection link, IControlChannel control
     {
         lock (recoveryState)
         {
-            if (waiting is not null && Wire.Now - lastRecovery < 160_000) return;
+            if (waiting is not null) return;
             needsKeyframe = true;
-            waiting = null;
             deferred.Clear();
-            link.CancelRecovery();
         }
     }
 
@@ -94,7 +93,7 @@ internal sealed class HostVideo(ISessionConnection link, IControlChannel control
                 bool force, requesting;
                 lock (recoveryState)
                 {
-                    if (waiting is not null && now - lastRecovery < 220_000) continue;
+                    if (waiting is not null && now - lastRecovery < RecoveryTimeout) continue;
                     if (waiting is not null)
                     {
                         waiting = null;

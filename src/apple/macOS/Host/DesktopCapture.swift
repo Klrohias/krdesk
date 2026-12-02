@@ -10,7 +10,7 @@ final class DesktopCapture {
     private let height: Int
     let displayID: CGDirectDisplayID
 
-    static func start(link: any SessionConnection, codec: Wire.Codec, settings: Wire.Settings, fec: Bool,
+    static func start(link: any SessionConnection, codec: Wire.Codec, settings: Wire.Settings, fec: Bool, recoveryFollowup: Bool,
                       failed: @escaping @Sendable (Error) -> Void) async throws -> DesktopCapture {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first,
@@ -19,7 +19,8 @@ final class DesktopCapture {
         let width = max(2, Int(Double(display.width) * scale) / 2 * 2)
         let height = max(2, Int(Double(display.height) * scale) / 2 * 2)
         let encoder = try VideoEncoder(width: width, height: height, codec: codec, settings: settings)
-        let pipeline = try CapturePipeline(link: link, encoder: encoder, settings: settings, fec: fec, failed: failed)
+        let pipeline = try CapturePipeline(link: link, encoder: encoder, settings: settings, fec: fec,
+                                           recoveryFollowup: recoveryFollowup, failed: failed)
         let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
         let stream = SCStream(filter: filter, configuration: configuration(width, height, settings), delegate: pipeline)
         try stream.addStreamOutput(pipeline, type: .screen, sampleHandlerQueue: pipeline.queue)
@@ -71,6 +72,7 @@ private final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate,
     private let link: any SessionConnection
     private let audio: AudioEncoder
     private let fec: Bool
+    private let recoveryFollowup: Bool
     private let failed: @Sendable (Error) -> Void
     private let origin = CMClockGetTime(CMClockGetHostTimeClock())
     private var encoder: VideoEncoder
@@ -86,12 +88,13 @@ private final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate,
     private var waiting: Wire.FrameRef?
     private var recoveryAttempts = 0
 
-    init(link: any SessionConnection, encoder: VideoEncoder, settings: Wire.Settings, fec: Bool,
+    init(link: any SessionConnection, encoder: VideoEncoder, settings: Wire.Settings, fec: Bool, recoveryFollowup: Bool,
          failed: @escaping @Sendable (Error) -> Void) throws {
         self.link = link
         self.encoder = encoder
         self.settings = settings
         self.fec = fec
+        self.recoveryFollowup = recoveryFollowup
         self.failed = failed
         audio = try AudioEncoder()
     }
@@ -151,6 +154,7 @@ private final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate,
             self.waiting = nil
             self.recoveryAttempts = 0
             self.link.finishRecovery()
+            if self.recoveryFollowup { self.primeDecoder(after: ref) }
         }
     }
 
@@ -164,6 +168,19 @@ private final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate,
     private func encodeLatest() {
         guard let latest, let time = relative(CMClockGetTime(CMClockGetHostTimeClock())) else { return }
         encode(latest, pts: time)
+    }
+
+    private func primeDecoder(after ref: Wire.FrameRef) {
+        let end = ref.sequence &+ 5
+        let interval = 1_000_000 / Int(settings.fps)
+        // A static desktop may provide no further capture callbacks after a recovery frame.
+        for index in 1...4 {
+            queue.asyncAfter(deadline: .now() + .microseconds(index * interval)) { [weak self] in
+                guard let self, self.active, self.generation == ref.generation, !self.needsKeyframe,
+                      Int32(bitPattern: self.sequence &- end) < 0 else { return }
+                self.encodeLatest()
+            }
+        }
     }
 
     private func encode(_ image: CVPixelBuffer, pts: UInt64) {
@@ -203,6 +220,7 @@ private final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate,
         let frame = Wire.VideoFrame(ref: ref, pts: pts, keyframe: keyframe, payload: payload)
         sequence &+= 1
         if forced {
+            recoveryAttempts = 0
             needsKeyframe = false
             waiting = ref
             link.sendRecovery(frame)
@@ -210,7 +228,8 @@ private final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate,
                 guard let self, self.active, self.waiting == ref else { return }
                 self.waiting = nil
                 self.needsKeyframe = true
-                self.retryKeyframe()
+                self.link.finishRecovery()
+                self.scheduleKeyframeRetry()
             }
         } else {
             let accepted = link.sendVideo(frame, fec: fec) { [weak self] in self?.requestKeyframe() }
@@ -220,7 +239,11 @@ private final class CapturePipeline: NSObject, SCStreamOutput, SCStreamDelegate,
 
     private func retryKeyframe() {
         recoveryAttempts += 1
-        guard recoveryAttempts <= 4 else { fail(QUICError.backpressure); return }
+        guard recoveryAttempts <= 4 else { fail(VideoError.encodingStalled); return }
+        scheduleKeyframeRetry()
+    }
+
+    private func scheduleKeyframeRetry() {
         queue.asyncAfter(deadline: .now() + .milliseconds(120)) { [weak self] in
             guard let self, self.active, self.needsKeyframe else { return }
             self.encodeLatest()

@@ -5,12 +5,13 @@ import KRDeskCore
 import VideoToolbox
 
 enum VideoError: LocalizedError {
-    case codec(OSStatus), invalidConfiguration, displayUnavailable
+    case codec(OSStatus), invalidConfiguration, displayUnavailable, encodingStalled
     var errorDescription: String? {
         switch self {
         case .codec(let status): "The video codec returned error \(status)."
         case .invalidConfiguration: "The peer sent an invalid video configuration."
         case .displayUnavailable: "The desktop is unavailable."
+        case .encodingStalled: "视频编码器连续无法生成关键帧。"
         }
     }
 }
@@ -44,9 +45,10 @@ final class VideoDecoder: @unchecked Sendable {
         VTSessionSetProperty(session, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
     }
 
-    func decode(_ frame: Wire.VideoFrame, result: @escaping @Sendable (DecodedVideoImage?) -> Void) {
+    @discardableResult
+    func decode(_ frame: Wire.VideoFrame, result: @escaping @Sendable (DecodedVideoImage?) -> Void) -> Bool {
         dispatchPrecondition(condition: .onQueue(queue))
-        guard inFlight < 6, let sample = makeSample(frame) else { result(nil); return }
+        guard inFlight < 6, let sample = makeSample(frame) else { result(nil); return false }
         inFlight += 1
         let status = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample, flags: ._EnableAsynchronousDecompression,
                                                        infoFlagsOut: nil) { [weak self] status, _, image, _, _ in
@@ -61,6 +63,7 @@ final class VideoDecoder: @unchecked Sendable {
             inFlight -= 1
             result(nil)
         }
+        return status == noErr
     }
 
     private func makeSample(_ frame: Wire.VideoFrame) -> CMSampleBuffer? {

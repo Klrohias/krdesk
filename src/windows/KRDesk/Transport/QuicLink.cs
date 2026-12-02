@@ -1,290 +1,222 @@
 using System.IO;
-using System.Net;
-using System.Runtime.InteropServices;
-using System.Security.Cryptography.X509Certificates;
 using System.Threading.Channels;
+using Meziantou.Framework.MsQuic;
 using KRDesk.Protocol;
 
 namespace KRDesk.Transport;
 
 internal sealed class QuicLink : ISessionConnection
 {
-    private readonly MsQuic api = MsQuic.Shared;
-    private readonly Lock handles = new();
-    private readonly DevicePin? expectedPin;
+    private readonly MsQuicConnection connection;
     private readonly bool host;
-    private readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly TaskCompletionSource ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly TaskCompletionSource<QuicStream> controlReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly Channel<Frame> recoveries = Lossy<Frame>(2);
-    private readonly Channel<byte[]> video = Lossy<byte[]>(432);
-    private readonly Channel<AudioPacket> audio = Lossy<AudioPacket>(12);
-    private readonly Channel<Pointer> pointer = Lossy<Pointer>(1);
-    private GCHandle context;
-    private nint handle;
-    private Task? disposal;
-    private QuicStream? recovery;
-    private int inboundRecoveries;
-    private int reportedDatagramLimit = -1;
-    private int fallbackDatagramLimit;
-    private readonly int[] pending = new int[5];
-    private DevicePin? observed;
-    private Exception? error;
-    private volatile bool closing;
+    private readonly CancellationTokenSource lifetime = new();
+    private readonly TaskCompletionSource stopping = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<IControlChannel> control = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly Channel<byte[]> video = Latest<byte[]>(512);
+    private readonly Channel<AudioPacket> audio = Latest<AudioPacket>(12);
+    private readonly Channel<Pointer> pointer = Latest<Pointer>(1);
+    private readonly Channel<Frame> recoveries = Latest<Frame>(2);
+    private readonly QuicDatagramSender datagrams;
+    private readonly QuicRecovery recovery;
+    private readonly Task run;
+    private Exception? failure;
 
-    private QuicLink(bool host, DevicePin? pin) { this.host = host; expectedPin = pin; }
-    internal int DatagramLimit
+    internal QuicLink(MsQuicConnection connection, bool host)
     {
-        get
+        this.connection = connection;
+        this.host = host;
+        datagrams = new(connection);
+        recovery = new(connection, recoveries.Writer);
+        run = Task.Run(Run);
+    }
+
+    internal static Task<DevicePin> Probe(Endpoint endpoint, CancellationToken token) => QuicDialer.Probe(endpoint, token);
+
+    internal static async Task<QuicLink> Connect(Endpoint endpoint, DevicePin pin, CancellationToken token)
+    {
+        var link = new QuicLink(await QuicDialer.Connect(endpoint, pin, token), host: false);
+        try
         {
-            var reported = Volatile.Read(ref reportedDatagramLimit);
-            return reported >= 0 ? Math.Min(Wire.MaxDatagram, reported) : Volatile.Read(ref fallbackDatagramLimit);
+            await link.WaitReady(token);
+            return link;
+        }
+        catch
+        {
+            await link.DisposeAsync();
+            throw;
         }
     }
+
+    internal int DatagramLimit => datagrams.Limit;
     public bool SupportsVideo => DatagramLimit >= Wire.MinVideoDatagram;
     public ChannelReader<byte[]> Video => video.Reader;
     public ChannelReader<AudioPacket> Audio => audio.Reader;
     public ChannelReader<Pointer> Pointer => pointer.Reader;
     public ChannelReader<Frame> Recoveries => recoveries.Reader;
-    public Task Ended => ended.Task;
-    public Exception? Failure => error;
+    public Task Ended => run;
+    public Exception? Failure => Volatile.Read(ref failure);
 
-    private static Channel<T> Lossy<T>(int capacity) => Channel.CreateBounded<T>(new BoundedChannelOptions(capacity)
-    {
-        SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.DropOldest
-    });
+    public Task WaitReady(CancellationToken token) => control.Task.WaitAsync(token);
+    public async Task<IControlChannel> Control(CancellationToken token) => await control.Task.WaitAsync(token);
 
-    private unsafe void Open(Endpoint endpoint)
+    public void Fail(Exception cause)
     {
-        context = GCHandle.Alloc(this);
+        Interlocked.CompareExchange(ref failure, cause, null);
+        stopping.TrySetResult();
+    }
+
+    public bool SendVideo(Frame frame, bool fec) => host && !stopping.Task.IsCompleted && datagrams.SendVideo(frame, fec);
+    public bool SendAudio(AudioPacket packet) => host && !stopping.Task.IsCompleted && datagrams.SendAudio(packet);
+    public bool SendPointer(Pointer point) => !host && !stopping.Task.IsCompleted && datagrams.SendPointer(point);
+    public void SendRecovery(Frame frame) { if (host && !stopping.Task.IsCompleted) recovery.Send(frame); }
+    public void CancelRecovery() => recovery.CancelSend();
+
+    public ValueTask DisposeAsync()
+    {
+        stopping.TrySetResult();
+        return new(run);
+    }
+
+    private async Task Run()
+    {
+        var token = lifetime.Token;
+        MsQuicStream? stream = null;
+        QuicControlChannel? channel = null;
+        Task? inbound = null;
+        Task? outboundRecovery = null;
+        Task? inboundDatagrams = null;
         try
         {
-            handle = api.Open((nint)(delegate* unmanaged<nint, nint, MsQuic.Event*, int>)&Callback, GCHandle.ToIntPtr(context));
-            api.Start(handle, endpoint);
+            using var setup = CancellationTokenSource.CreateLinkedTokenSource(token);
+            setup.CancelAfter(TimeSpan.FromSeconds(10));
+            // Dispose may be called while the host is still waiting for a preface.
+            var opening = OpenControl(setup.Token);
+            if (await Task.WhenAny(opening, stopping.Task) != opening) await setup.CancelAsync();
+            stream = await opening;
+            if (!SupportsVideo) throw new IOException("当前连接未协商出可用于串流的 QUIC 数据报容量。");
+            channel = new QuicControlChannel(stream, token, Fail);
+            control.TrySetResult(channel);
+            inbound = AcceptStreams(token);
+            inboundDatagrams = ReadDatagrams(token);
+            if (host) outboundRecovery = recovery.SendFrames(token);
+            var recoveryWorker = outboundRecovery ?? stopping.Task;
+            await Task.WhenAny(stopping.Task, connection.Closed, inbound, inboundDatagrams, channel.Ended, recoveryWorker);
+            // An inbound FIN closes just that direction. Leave records readable and allow a final reply.
+            if (channel.Ended.IsCompletedSuccessfully && !stopping.Task.IsCompleted && !inbound.IsCompleted)
+                await Task.WhenAny(stopping.Task, connection.Closed, inbound, inboundDatagrams, recoveryWorker,
+                    Task.Delay(TimeSpan.FromSeconds(2), token));
+            if (connection.Closed.IsCompleted) throw await connection.Closed;
+            if (inboundDatagrams.IsCompleted) await inboundDatagrams;
+            if (inbound.IsCompleted) await inbound;
+            if (channel.Ended.IsCompleted) await channel.Ended;
+            if (recoveryWorker.IsCompleted) await recoveryWorker;
+        }
+        catch (MsQuicException error) when (error.ApplicationErrorCode == 0) { }
+        catch (OperationCanceledException) when (stopping.Task.IsCompleted) { }
+        catch (Exception error) { Fail(error); }
+        finally
+        {
+            stopping.TrySetResult();
+            control.TrySetException(Failure ?? new IOException("远程连接已关闭。"));
+            _ = control.Task.Exception;
+            datagrams.Stop();
+            await lifetime.CancelAsync();
+            recovery.CancelSend();
+            try
+            {
+                await Join(connection.CloseAsync(0).AsTask());
+                if (inbound is not null) await Join(inbound);
+                if (inboundDatagrams is not null) await Join(inboundDatagrams);
+                if (outboundRecovery is not null) await Join(outboundRecovery);
+                if (channel is not null) await Join(channel.Completion);
+                if (stream is not null) await Join(stream.DisposeAsync().AsTask());
+            }
+            finally
+            {
+                try { await Join(connection.DisposeAsync().AsTask()); }
+                finally
+                {
+                    lifetime.Dispose();
+                    video.Writer.TryComplete();
+                    audio.Writer.TryComplete();
+                    pointer.Writer.TryComplete();
+                    recoveries.Writer.TryComplete();
+                }
+            }
+        }
+    }
+
+    private async Task<MsQuicStream> OpenControl(CancellationToken token)
+    {
+        var stream = host ? await connection.AcceptInboundStreamAsync(token) :
+            await connection.OpenOutboundStreamAsync(MsQuicStreamType.Bidirectional, token);
+        try
+        {
+            // Hosts accept the first viewer bidi stream with the application preface.
+            // Current viewers always open stream 0.
+            if (stream.Type != MsQuicStreamType.Bidirectional || (stream.Id & 3) != 0 || (!host && stream.Id != 0))
+                throw Wire.Invalid("无效的 QUIC 控制流。");
+            stream.Priority = ushort.MaxValue;
+            var preface = Wire.Preface.ToArray();
+            if (!host) await stream.WriteAsync(preface, token);
+            else
+            {
+                var received = new byte[preface.Length];
+                await stream.ReadExactlyAsync(received, token);
+                if (!received.AsSpan().SequenceEqual(preface)) throw Wire.Invalid("无效的控制流前缀。");
+            }
+            return stream;
         }
         catch
         {
-            if (handle != 0) api.CloseConnection(handle);
-            handle = 0;
-            context.Free();
+            stream.Abort(MsQuicAbortDirection.Both, 1);
+            await stream.DisposeAsync();
             throw;
         }
     }
 
-    internal static async Task<DevicePin> Probe(Endpoint endpoint, CancellationToken token)
+    private async Task AcceptStreams(CancellationToken token)
     {
-        await using var link = new QuicLink(false, null);
-        link.Open(endpoint);
-        await link.ended.Task.WaitAsync(token);
-        return link.observed ?? throw link.error ?? new IOException("远程设备未提供证书。");
-    }
-
-    internal static async Task<QuicLink> Connect(Endpoint endpoint, DevicePin pin, CancellationToken token)
-    {
-        var link = new QuicLink(false, pin);
-        link.Open(endpoint);
+        var transfers = new List<Task>(2);
         try
         {
-            await link.WaitReady(token);
-            lock (link.handles)
+            while (true)
             {
-                if (link.closing) throw new IOException("远程连接已关闭。");
-                var stream = QuicStream.Open(link, link.handle, uni: false);
-                link.controlReady.TrySetResult(stream);
-                stream.Send(Wire.Preface);
-            }
-            return link;
-        }
-        catch { await link.DisposeAsync(); throw; }
-    }
-
-    internal static unsafe int Adopt(nint connection, nint configuration, out QuicLink link)
-    {
-        link = new QuicLink(true, null) { handle = connection };
-        link.context = GCHandle.Alloc(link);
-        link.api.SetCallback(connection, (nint)(delegate* unmanaged<nint, nint, MsQuic.Event*, int>)&Callback, GCHandle.ToIntPtr(link.context));
-        var result = link.api.Accept(connection, configuration);
-        if (result < 0) link.context.Free();
-        return result;
-    }
-
-    public Task WaitReady(CancellationToken token) => ready.Task.WaitAsync(token);
-    public async Task<IControlChannel> Control(CancellationToken token) => await controlReady.Task.WaitAsync(token);
-    public void Fail(Exception cause)
-    {
-        Interlocked.CompareExchange(ref error, cause, null);
-        Stop();
-    }
-
-    private void Stop()
-    {
-        lock (handles)
-        {
-            if (closing || handle == 0) return;
-            closing = true;
-            api.Shutdown(handle);
-        }
-    }
-
-    public bool SendVideo(Frame frame, bool fec) => Fragments.Send(frame, DatagramLimit, fec, SendVideoShard);
-    public bool SendAudio(AudioPacket packet) => SendDatagram(Wire.Packet(packet), DatagramKind.Audio);
-    public bool SendPointer(Pointer point) => SendDatagram(Wire.Packet(point), DatagramKind.Pointer);
-    private bool SendVideoShard(byte[] bytes) => SendDatagram(bytes, DatagramKind.Video);
-
-    private unsafe bool SendDatagram(byte[] bytes, DatagramKind channel)
-    {
-        var kind = (int)channel;
-        var limit = channel switch { DatagramKind.Video => 256, DatagramKind.Audio => 8, _ => 2 };
-        lock (handles)
-        {
-            if (closing || bytes.Length > DatagramLimit) return false;
-            if (Interlocked.Increment(ref pending[kind]) > limit)
-            {
-                Interlocked.Decrement(ref pending[kind]);
-                return false;
-            }
-            var buffer = MsQuic.Allocate(bytes);
-            var status = api.Datagram(handle, buffer, channel != DatagramKind.Video);
-            if (status >= 0) return true;
-            MsQuic.Free((nint)buffer);
-            Interlocked.Decrement(ref pending[kind]);
-            if (status == MsQuic.InvalidParameter && Volatile.Read(ref reportedDatagramLimit) < 0)
-            {
-                // MsQuic rejects overlong sends synchronously. Lower the trial size until it fits or it is below the protocol minimum.
-                var smaller = bytes.Length > Wire.MinVideoDatagram ? Math.Max(Wire.MinVideoDatagram, bytes.Length / 2) : 0;
-                Volatile.Write(ref fallbackDatagramLimit, smaller);
-            }
-            return false;
-        }
-    }
-
-    public void SendRecovery(Frame frame)
-    {
-        lock (handles)
-        {
-            if (closing) return;
-            recovery?.Abort();
-            recovery = QuicStream.Open(this, handle, uni: true);
-            recovery.Send(Wire.Recovery(frame), fin: true);
-        }
-    }
-
-    public void CancelRecovery()
-    {
-        lock (handles) { recovery?.Abort(); recovery = null; }
-    }
-
-    internal void Recovered(Frame frame) => recoveries.Writer.TryWrite(frame);
-    internal void ReleaseRecovery() => Interlocked.Decrement(ref inboundRecoveries);
-
-    public ValueTask DisposeAsync()
-    {
-        lock (handles) return new(disposal ??= DisposeCore());
-    }
-
-    private async Task DisposeCore()
-    {
-        if (handle == 0) return;
-        Stop();
-        await ended.Task.ConfigureAwait(false);
-        // A callback may still be unwinding after it signaled completion.
-        await Task.Yield();
-        nint connection;
-        lock (handles) { connection = handle; handle = 0; }
-        api.CloseConnection(connection);
-        context.Free();
-    }
-
-    [UnmanagedCallersOnly]
-    private static unsafe int Callback(nint native, nint context, MsQuic.Event* evt)
-    {
-        var link = (QuicLink)GCHandle.FromIntPtr(context).Target!;
-        try { return link.Receive(evt); }
-        catch (Exception failure) { link.Fail(failure); return MsQuic.Abort; }
-    }
-
-    private unsafe int Receive(MsQuic.Event* evt)
-    {
-        switch (evt->Type)
-        {
-            case 0:
-                if (!host && (expectedPin is null || observed is null || !expectedPin.Matches(observed))) return MsQuic.Abort;
-                // On a server MsQuic can process the peer parameters before the listener owns the connection.
-                // In that case a size-change event may arrive later or may never be raised for the first limit.
-                if (reportedDatagramLimit < 0 && api.CanSendDatagrams(handle))
-                    Volatile.Write(ref fallbackDatagramLimit, Wire.MaxDatagram);
-                ready.TrySetResult();
-                break;
-            case 1:
-                Interlocked.CompareExchange(ref error, new IOException($"QUIC 连接已结束 (0x{evt->Status:X8})。"), null);
-                break;
-            case 3:
-                closing = true;
-                var failure = error ?? new IOException("远程连接已关闭。");
-                ready.TrySetException(failure);
-                controlReady.TrySetException(failure);
-                recoveries.Writer.TryComplete();
-                video.Writer.TryComplete();
-                audio.Writer.TryComplete();
-                pointer.Writer.TryComplete();
-                ended.TrySetResult();
-                break;
-            case 6:
-                var uni = (evt->Int & 1) != 0;
-                if (host && !uni && !controlReady.Task.IsCompleted)
-                    controlReady.TrySetResult(QuicStream.Adopt(this, evt->First, false));
-                else if (!host && uni && Interlocked.Increment(ref inboundRecoveries) <= 2)
-                    QuicStream.Adopt(this, evt->First, true);
+                var stream = await connection.AcceptInboundStreamAsync(token);
+                transfers.RemoveAll(task => task.IsCompletedSuccessfully);
+                if (!host && stream.Type == MsQuicStreamType.Unidirectional && (stream.Id & 3) == 3 && transfers.Count < 2)
+                    transfers.Add(recovery.Receive(stream, token));
+                else if (!host && stream.Type == MsQuicStreamType.Unidirectional && (stream.Id & 3) == 3)
+                {
+                    stream.Abort(MsQuicAbortDirection.Read, 1);
+                    await stream.DisposeAsync();
+                }
                 else
                 {
-                    if (!host && uni) ReleaseRecovery();
-                    var extra = QuicStream.Adopt(this, evt->First, false);
-                    extra.Abort();
-                    Fail(Wire.Invalid("远程设备打开了意外的 QUIC 流。"));
+                    stream.Abort(stream.CanWrite ? MsQuicAbortDirection.Both : MsQuicAbortDirection.Read, 1);
+                    await stream.DisposeAsync();
+                    throw Wire.Invalid("远程设备打开了意外的 QUIC 流。");
                 }
-                break;
-            case 10:
-                Volatile.Write(ref reportedDatagramLimit, evt->Flag != 0 ? evt->DatagramLimit : 0);
-                break;
-            case 11:
-                var data = (MsQuic.Buffer*)evt->First;
-                if (data->Length is < 1 or > Wire.MaxDatagram || (evt->Int & 1) != 0) break;
-                RouteDatagram(new ReadOnlySpan<byte>(data->Data, (int)data->Length));
-                break;
-            case 12:
-                if (evt->First != 0 && (evt->Int == 1 || evt->Int >= 3))
-                {
-                    var sent = (MsQuic.Buffer*)evt->First;
-                    var kind = (DatagramKind)sent->Data[0];
-                    var channel = kind == DatagramKind.VideoParity ? DatagramKind.Video : kind;
-                    Interlocked.Decrement(ref pending[(int)channel]);
-                    MsQuic.Free(evt->First);
-                    evt->First = 0;
-                }
-                break;
-            case 15:
-                if (evt->First == 0) return MsQuic.Abort;
-                var der = (MsQuic.Buffer*)evt->First;
-                if (der->Length is < 1 or > 65_536) return MsQuic.Abort;
-                using (var certificate = X509CertificateLoader.LoadCertificate(new ReadOnlySpan<byte>(der->Data, (int)der->Length)))
-                    observed = DevicePin.From(certificate);
-                if (expectedPin is null) return MsQuic.Abort;
-                if (!expectedPin.Matches(observed))
-                {
-                    error = new IOException("设备指纹已变化。核实新指纹后，请先忘记此设备再连接。");
-                    return MsQuic.Abort;
-                }
-                break;
+            }
         }
-        return 0;
+        finally
+        {
+            await Task.WhenAll(transfers);
+        }
     }
 
-    private void RouteDatagram(ReadOnlySpan<byte> bytes)
+    private async Task ReadDatagrams(CancellationToken token)
     {
+        while (!token.IsCancellationRequested) RouteDatagram(await connection.ReceiveDatagramAsync(token));
+    }
+
+    private void RouteDatagram(byte[] bytes)
+    {
+        if (stopping.Task.IsCompleted || bytes.Length is < 1 or > Wire.MaxDatagram) return;
         switch ((DatagramKind)bytes[0])
         {
-            case DatagramKind.Video or DatagramKind.VideoParity when !host:
-                video.Writer.TryWrite(bytes.ToArray());
+            case DatagramKind.Video or DatagramKind.VideoParity when !host && bytes.Length > Wire.VideoHeader:
+                video.Writer.TryWrite(bytes);
                 break;
             case DatagramKind.Audio when !host && bytes.Length > Wire.AudioHeader:
                 audio.Writer.TryWrite(Wire.ReadAudio(bytes));
@@ -294,214 +226,17 @@ internal sealed class QuicLink : ISessionConnection
                 break;
         }
     }
-}
 
-internal sealed class QuicStream : IControlChannel
-{
-    private readonly MsQuic api = MsQuic.Shared;
-    private readonly QuicLink link;
-    private readonly Lock handles = new();
-    private readonly Wire.ControlReader? parser;
-    private readonly MemoryStream? recovery;
-    private readonly Channel<Wire.Control> records = Channel.CreateBounded<Wire.Control>(128);
-    private readonly TaskCompletionSource sentFin = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private GCHandle context;
-    private nint handle;
-    private int pending;
-    private bool recoveryEmitted;
-
-    private QuicStream(QuicLink link, bool inbound, bool uni)
+    private async Task Join(Task task)
     {
-        this.link = link;
-        if (!uni) parser = new Wire.ControlReader(inbound);
-        else if (inbound) recovery = new MemoryStream();
+        try { await task; }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        catch (MsQuicException error) when (error.ApplicationErrorCode == 0) { }
+        catch (Exception error) { Interlocked.CompareExchange(ref failure, error, null); }
     }
 
-    public ChannelReader<Wire.Control> Records => records.Reader;
-
-    internal static unsafe QuicStream Open(QuicLink link, nint connection, bool uni)
+    private static Channel<T> Latest<T>(int capacity) => Channel.CreateBounded<T>(new BoundedChannelOptions(capacity)
     {
-        var stream = new QuicStream(link, false, uni);
-        stream.context = GCHandle.Alloc(stream);
-        try
-        {
-            stream.handle = stream.api.OpenStream(connection, Address, GCHandle.ToIntPtr(stream.context), uni);
-            if (!uni) stream.api.Prioritize(stream.handle);
-            MsQuic.Check(stream.api.StartStream(stream.handle), "启动 QUIC 流");
-            return stream;
-        }
-        catch
-        {
-            if (stream.handle != 0) stream.api.CloseStream(stream.handle);
-            stream.context.Free();
-            throw;
-        }
-    }
-
-    internal static unsafe QuicStream Adopt(QuicLink link, nint handle, bool uni)
-    {
-        var stream = new QuicStream(link, true, uni) { handle = handle };
-        stream.context = GCHandle.Alloc(stream);
-        stream.api.SetCallback(handle, Address, GCHandle.ToIntPtr(stream.context));
-        if (!uni) stream.api.Prioritize(handle);
-        return stream;
-    }
-
-    public void Send<T>(Message type, T payload, bool fin = false) => Send(Wire.Record(type, payload), fin);
-
-    internal unsafe void Send(ReadOnlySpan<byte> bytes, bool fin = false)
-    {
-        lock (handles)
-        {
-            if (handle == 0) throw new IOException("QUIC 流已关闭。");
-            if (Interlocked.Increment(ref pending) > 128)
-            {
-                Interlocked.Decrement(ref pending);
-                var error = new IOException("远程控制流积压。");
-                link.Fail(error);
-                throw error;
-            }
-            var buffer = MsQuic.Allocate(bytes);
-            var status = api.StreamSend(handle, buffer, fin);
-            if (status >= 0) return;
-            MsQuic.Free((nint)buffer);
-            Interlocked.Decrement(ref pending);
-            MsQuic.Check(status, "发送 QUIC 流数据");
-        }
-    }
-
-    public Task FinishSent(CancellationToken token) => sentFin.Task.WaitAsync(TimeSpan.FromMilliseconds(400), token);
-    internal void Abort() { lock (handles) { if (handle != 0) api.AbortStream(handle); } }
-
-    private static unsafe nint Address => (nint)(delegate* unmanaged<nint, nint, MsQuic.Event*, int>)&Callback;
-
-    [UnmanagedCallersOnly]
-    private static unsafe int Callback(nint native, nint context, MsQuic.Event* evt)
-    {
-        var stream = (QuicStream)GCHandle.FromIntPtr(context).Target!;
-        try { stream.Receive(native, evt); return 0; }
-        catch (Exception failure) { stream.link.Fail(failure); return MsQuic.Abort; }
-    }
-
-    private unsafe void Receive(nint native, MsQuic.Event* evt)
-    {
-        switch (evt->Type)
-        {
-            case 0 when evt->Status < 0 && parser is not null:
-                MsQuic.Check(evt->Status, "启动控制流");
-                break;
-            case 1:
-                if ((evt->StreamFlags & 1) != 0) throw Wire.Invalid("应用消息必须使用 1-RTT。");
-                if (recovery is not null && evt->StreamLength > (ulong)(Wire.MaxFrame + Wire.RecoveryHeader - recovery.Length))
-                    throw Wire.Invalid("恢复帧超出大小上限。");
-                for (var i = 0; i < evt->StreamCount; i++)
-                {
-                    var buffer = evt->StreamBuffers[i];
-                    var bytes = new ReadOnlySpan<byte>(buffer.Data, checked((int)buffer.Length));
-                    if (parser is not null) parser.Receive(bytes, record =>
-                    {
-                        if (!records.Writer.TryWrite(record)) throw Wire.Invalid("控制流接收队列已满。");
-                    });
-                    else recovery?.Write(bytes);
-                }
-                if (recovery is not null && (evt->StreamFlags & 2) != 0) EmitRecovery();
-                break;
-            case 2:
-                MsQuic.Free(evt->Second);
-                Interlocked.Decrement(ref pending);
-                break;
-            case 3:
-                if (recovery is not null) EmitRecovery();
-                if (parser is { } control)
-                {
-                    if (control.HasPartialRecord) throw Wire.Invalid("控制流在记录尚未接收完整时结束。");
-                    records.Writer.TryComplete();
-                }
-                break;
-            case 4 or 5:
-                if (parser is not null) records.Writer.TryComplete();
-                break;
-            case 6:
-                sentFin.TrySetResult();
-                break;
-            case 7:
-                lock (handles) handle = 0;
-                records.Writer.TryComplete();
-                sentFin.TrySetResult();
-                if (recovery is not null)
-                {
-                    recovery.Dispose();
-                    link.ReleaseRecovery();
-                }
-                api.CloseStream(native);
-                context.Free();
-                break;
-        }
-    }
-
-    private void EmitRecovery()
-    {
-        if (recoveryEmitted || recovery is null) return;
-        recoveryEmitted = true;
-        link.Recovered(Wire.ReadRecovery(recovery.GetBuffer().AsSpan(0, (int)recovery.Length)));
-    }
-}
-
-internal sealed class QuicHost : IDisposable
-{
-    private readonly MsQuic api = MsQuic.Shared;
-    private readonly nint configuration;
-    private readonly Action<QuicLink, string> accepted;
-    private readonly GCHandle context;
-    private nint listener;
-    private int count, disposed;
-    internal ushort Port { get; }
-
-    internal unsafe QuicHost(ushort port, X509Certificate2 identity, Action<QuicLink, string> accepted, IPAddress? bind = null)
-    {
-        this.accepted = accepted;
-        configuration = api.Configuration(identity);
-        context = GCHandle.Alloc(this);
-        try
-        {
-            listener = api.Listen((nint)(delegate* unmanaged<nint, nint, MsQuic.Event*, int>)&Callback, GCHandle.ToIntPtr(context), port, bind);
-            Port = api.LocalPort(listener);
-        }
-        catch { Dispose(); throw; }
-    }
-
-    internal void Released() => Interlocked.Decrement(ref count);
-
-    [UnmanagedCallersOnly]
-    private static unsafe int Callback(nint native, nint context, MsQuic.Event* evt)
-    {
-        if (evt->Type != 0) return 0;
-        var host = (QuicHost)GCHandle.FromIntPtr(context).Target!;
-        if (Interlocked.Increment(ref host.count) > 8) { host.Released(); return MsQuic.Abort; }
-        var source = MsQuic.Address(((nint*)evt->First)[2]);
-        try
-        {
-            var result = QuicLink.Adopt(evt->Second, host.configuration, out var link);
-            if (result < 0) { host.Released(); return result; }
-            _ = Task.Run(() => host.Run(link, source));
-            return 0;
-        }
-        catch { host.Released(); return MsQuic.Abort; }
-    }
-
-    private async Task Run(QuicLink link, string source)
-    {
-        try { accepted(link, source); await link.Ended.ConfigureAwait(false); }
-        catch (Exception error) { link.Fail(error); }
-        finally { await link.DisposeAsync(); Released(); }
-    }
-
-    public void Dispose()
-    {
-        if (Interlocked.Exchange(ref disposed, 1) != 0) return;
-        var handle = Interlocked.Exchange(ref listener, 0);
-        if (handle != 0) api.CloseListener(handle);
-        api.CloseConfiguration(configuration);
-        context.Free();
-    }
+        SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest
+    });
 }

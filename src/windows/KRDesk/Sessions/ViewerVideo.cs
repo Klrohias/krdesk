@@ -75,7 +75,7 @@ internal sealed class ViewerVideo(ISessionConnection link, IControlChannel contr
                 {
                     decoder.Pump(sample => Decoded(sample, Wire.Now));
                     now = Wire.Now;
-                    if (gapSince != 0 && now - gapSince >= 45_000 || decodingRecovery is not null && referenceStarted != 0 && now - referenceStarted >= 400_000)
+                    if (gapSince != 0 && now - gapSince >= 45_000 || decodingRecovery is not null && now - referenceStarted >= 700_000)
                     {
                         Request(now);
                         Reset();
@@ -126,7 +126,7 @@ internal sealed class ViewerVideo(ISessionConnection link, IControlChannel contr
         if (config.Generation != frame.Ref.Generation || expected is { } seq && !waiting && !Wire.After(frame.Ref.Sequence, seq - 1)) return;
         if (decodingRecovery is { } prior && !Wire.After(frame.Ref.Sequence, prior.Ref.Sequence)) return;
         decodingRecovery = frame;
-        referenceStarted = 0;
+        referenceStarted = now;
         expected = null;
         gapSince = 0;
         waiting = true;
@@ -145,12 +145,14 @@ internal sealed class ViewerVideo(ISessionConnection link, IControlChannel contr
 
     private void Drain(HardwareH264 decoder, ulong now)
     {
-        if (decodingRecovery is { } reference && referenceStarted == 0 && decoder.CanAccept)
+        if (waiting)
         {
-            if (Push(decoder, reference, true)) referenceStarted = now;
-            return;
+            if (decodingRecovery is not { } reference || !Push(decoder, reference, true)) return;
+            // Some transforms need dependent samples before they output the reference.
+            control.Send(Message.KeyframeAck, reference.Ref);
+            expected = reference.Ref.Sequence + 1;
+            waiting = false;
         }
-        if (waiting) return;
         while (decoder.CanAccept && expected is { } sequence && reorder.TryGetValue(sequence, out var frame))
         {
             if (!Push(decoder, frame, false)) break;
@@ -172,17 +174,13 @@ internal sealed class ViewerVideo(ISessionConnection link, IControlChannel contr
     {
         // krdesk/1 requires decode order to match presentation order. Some MFTs replace input timestamps.
         if (!submitted.TryDequeue(out var frame)) return;
-        if (decodingRecovery is { } reference && frame.Ref == reference.Ref)
-        {
-            // The successful output must be a hardware surface before releasing dependent frames.
-            using var buffer = sample.GetBufferByIndex(0);
-            using var surface = buffer.QueryInterface<IMFDXGIBuffer>();
-            control.Send(Message.KeyframeAck, frame.Ref);
-            decodingRecovery = null;
-            expected = frame.Ref.Sequence + 1;
-            waiting = false;
-        }
         if (waiting) return;
+        if (decodingRecovery is { } reference)
+        {
+            if (frame.Ref != reference.Ref) return;
+            decodingRecovery = null;
+            referenceStarted = 0;
+        }
         var due = clock.Due(frame.Pts, now, observe: false);
         if (now > due && now - due > 55_000 && !frame.Keyframe) return;
         if (presentation.Count == 4) presentation.Dequeue().Sample.Dispose();

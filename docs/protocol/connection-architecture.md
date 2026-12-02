@@ -17,11 +17,18 @@ The control stream carries Protobuf records. Video shards, Opus packets and poin
 - Windows `ViewerSession.Open` takes a `ConnectSession` delegate. `HostServer` can run without constructing a listener and accepts `ISessionConnection` through `AcceptConnection`.
 - Android `Session` takes a `SessionConnector` and consumes its `SessionConnection`. The current connector uses Kwik and verifies the pinned identity before returning the control channel.
 
-## macOS connection lifecycle
+## Connection lifecycle
 
-`QUICLink` owns the `NWConnectionGroup` and publishes readiness once TLS, the control stream and the datagram flow are all ready. The dialer creates the group in DATAGRAM mode, then explicitly opens bidirectional stream 0. The viewer's group receives incoming datagrams. A control channel consumes or writes the stream preface and owns the record parser and send budget. Datagrams and recovery streams have independent lifetimes and budgets. If one recovery stream expires, its slot is freed and the session remains open.
+1. Complete TLS before opening application streams. Fingerprint discovery completes the handshake and opens no application stream. A subsequent session verifies the accepted P-256 public key fingerprint during TLS.
+2. The viewer opens bidirectional stream 0 and writes `krdesk/1`. The host admits the first client-initiated bidirectional stream with the preface. The connection publishes readiness after the control stream and the negotiated DATAGRAM path are usable.
+3. Route subsequent server-initiated unidirectional streams to the viewer's recovery receiver. Bound concurrent recovery readers and retire each completed, reset or discarded stream. QUIC's `MAX_STREAMS` limit is cumulative. Use the backend's credit management to replenish the receive window as streams retire.
+4. Queue reliable control writes in order and bound unreliable traffic independently. Finish final control records with a stream FIN, with a bounded drain during shutdown. A failed recovery transfer releases its slot while the session continues. A control or connection failure ends the session and completes pending operations.
 
-The viewer starts `Hello` only after the link is ready. The admission deadline covers `Welcome` and `AuthResult` and reports which reply is pending. The transport separately reports TLS setup, control I/O and idle timeouts. `src/apple/Checks/run.sh transport --load` checks the transport under media load and repeats admission and close against one listener.
+Apple implements these rules with Network.framework. The dialer starts its `NWConnectionGroup` in DATAGRAM mode and extracts stream 0. `QUICLink` owns readiness, control framing and teardown on one serial queue. `DatagramChannel` owns the lossy flow and `RecoveryStreams` advances the receive limit when a stream is retired.
+
+Windows uses the `Meziantou.Framework.MsQuic` NuGet API for QUIC streams, DATAGRAM and certificate validation. The C# connection owns the control writer, bounded media delivery and recovery tasks. NuGet supplies the OpenSSL MsQuic runtime for Windows 10 and 11.
+
+`src/apple/Checks/run.sh transport --load` and `dotnet run --project src/windows/Checks -- --load` exercise connection setup, DATAGRAM traffic and repeated recovery streams. The Apple check also repeats admission and close against one listener.
 
 ## Additional reliable channels
 
