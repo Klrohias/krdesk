@@ -1,0 +1,21 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="1024"
+    android:viewportHeight="1024">
+    <!-- Match the Apple icon artwork and keep the mark inside Android's mask-safe area. -->
+    <group
+        android:pivotX="512"
+        android:pivotY="512"
+        android:scaleX="0.74"
+        android:scaleY="0.74">
+        <path
+            android:fillColor="#82C18C"
+            android:pathData="M260,230H645C676,230 703,256 703,289V382H627V311H281C270,311 261,320 261,332V547C261,557 267,565 277,565H427V644H244C208,644 178,616 178,580V309C178,267 216,230 260,230Z" />
+        <path
+            android:fillColor="#CFFCE2"
+            android:pathData="M426,409H776C813,409 846,441 846,477V737C846,774 815,807 778,807H386C350,807 321,779 321,743V668H397V725H748C757,725 764,718 764,709V506C764,497 757,490 748,490H598V547L465,455V644H426Z
+                M559,586H611V676Z
+                M517,609L558,680H520L507,624Z" />
+    </group>
+</vector>

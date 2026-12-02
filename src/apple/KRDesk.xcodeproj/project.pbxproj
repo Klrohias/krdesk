@@ -355,6 +355,7 @@
 				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = N7KMH3Y63U;
+				INFOPLIST_KEY_CFBundleDisplayName = KRDesk;
 				PROVISIONING_PROFILE_SPECIFIER = "";
 			};
 			name = Debug;
@@ -367,6 +368,7 @@
 				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = N7KMH3Y63U;
+				INFOPLIST_KEY_CFBundleDisplayName = KRDesk;
 				PROVISIONING_PROFILE_SPECIFIER = "";
 			};
 			name = Release;
@@ -396,6 +398,7 @@
 			baseConfigurationReference = B20000000000000000000004 /* iOS.xcconfig */;
 			buildSettings = {
 				DEVELOPMENT_TEAM = N7KMH3Y63U;
+				INFOPLIST_KEY_CFBundleDisplayName = KRDesk;
 			};
 			name = Debug;
 		};
@@ -404,6 +407,7 @@
 			baseConfigurationReference = B20000000000000000000004 /* iOS.xcconfig */;
 			buildSettings = {
 				DEVELOPMENT_TEAM = N7KMH3Y63U;
+				INFOPLIST_KEY_CFBundleDisplayName = KRDesk;
 			};
 			name = Release;
 		};
