@@ -1,12 +1,12 @@
 # krdesk
 
-krdesk is a direct-connect remote desktop app for macOS and Windows, with viewers for iPhone, iPad and Android. It carries video, Opus system audio, and keyboard and mouse input over QUIC. macOS supports H.264 and HEVC. Windows uses hardware H.264.
+krdesk is a direct-connect remote desktop app for macOS and Windows, with viewers for iPhone, iPad and Android. It carries video, Opus system audio, and keyboard and mouse input over QUIC. macOS supports H.264 and HEVC. Windows uses Media Foundation H.264.
 
 Current builds use the application identity `com.klrotech.krdesk` and start with fresh settings, device trust, and host credentials. Android installs this build as a separate app. On macOS, grant permissions and enable the login item again as needed. A host using a new device key presents a new fingerprint that viewers must verify before reconnecting.
 
 ## Run the Windows app
 
-The WPF app supports Windows 10 22H2 and Windows 11 x64. Build the self-contained ZIP with `pwsh -File src/windows/publish.ps1`, extract `dist/krdesk-windows-x64.zip`, and run `krdesk.exe`. See the Windows instructions for setup, hardware requirements and verification. [Windows documentation](src/windows/README.md)
+The WPF app supports Windows 10 22H2 and Windows 11 x64. Build the self-contained ZIP with `pwsh -File src/windows/publish.ps1`, extract `dist/krdesk-windows-x64.zip`, and run `krdesk.exe`. See the Windows instructions for setup, system requirements and verification. [Windows documentation](src/windows/README.md)
 
 ## Run the macOS app
 

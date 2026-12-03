@@ -3,37 +3,31 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
     <PlatformTarget>x64</PlatformTarget>
     <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
     <Nullable>enable</Nullable>
-    <ImplicitUsings>enable</ImplicitUsings>
+    <ImplicitUsings>disable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>krdesk</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
   <ItemGroup>
-    <InternalsVisibleTo Include="KRDesk.Checks" />
-    <PackageReference Include="Meziantou.Framework.MsQuic" Version="1.0.0" />
-    <PackageDownload Include="Microsoft.Native.Quic.MsQuic.OpenSSL" Version="[2.5.12]" />
     <PackageReference Include="Google.Protobuf" Version="3.36.2" />
     <PackageReference Include="Grpc.Tools" Version="2.85.0" PrivateAssets="all" />
-    <Protobuf Include="../../protocol/control.proto" ProtoRoot="../../protocol" GrpcServices="None" />
-    <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
-    <PackageReference Include="Concentus" Version="2.2.2" />
-    <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
+    <PackageReference Include="Meziantou.Framework.MsQuic" Version="1.0.0" GeneratePathProperty="true" />
+    <PackageDownload Include="Microsoft.Native.Quic.MsQuic.OpenSSL" Version="[2.5.12]" />
     <PackageReference Include="Vortice.MediaFoundation" Version="3.8.3" />
-    <None Include="$(NuGetPackageRoot)/meziantou.framework.msquic/1.0.0/LICENSE.txt"
-          Link="licenses/Meziantou.Framework.MsQuic-LICENSE.txt" CopyToPublishDirectory="PreserveNewest" />
-    <None Include="$(NuGetPackageRoot)/microsoft.native.quic.msquic.openssl/2.5.12/LICENSE"
-          Link="licenses/MsQuic-LICENSE.txt" CopyToPublishDirectory="PreserveNewest" />
-    <None Include="$(NuGetPackageRoot)/microsoft.native.quic.msquic.openssl/2.5.12/THIRD-PARTY-NOTICES"
-          Link="licenses/MsQuic-THIRD-PARTY-NOTICES.txt" CopyToPublishDirectory="PreserveNewest" />
-    <None Include="$(NuGetPackageRoot)/concentus/2.2.2/LICENSE" Link="licenses/Concentus-LICENSE.txt" CopyToPublishDirectory="PreserveNewest" />
+    <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
+    <PackageReference Include="Concentus" Version="2.2.2" GeneratePathProperty="true" />
+    <Protobuf Include="../../protocol/control.proto" ProtoRoot="../../protocol" GrpcServices="None" />
     <None Include="../licenses/*.txt" Link="licenses/%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="$(PkgMeziantou_Framework_MsQuic)/LICENSE.txt" Link="licenses/Meziantou-LICENSE.txt" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="$(PkgConcentus)/LICENSE" Link="licenses/Concentus-LICENSE.txt" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="$(NuGetPackageRoot)/microsoft.native.quic.msquic.openssl/2.5.12/LICENSE" Link="licenses/MsQuic-LICENSE.txt" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="$(NuGetPackageRoot)/microsoft.native.quic.msquic.openssl/2.5.12/THIRD-PARTY-NOTICES" Link="licenses/MsQuic-NOTICES.txt" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
-  <!-- Use the OpenSSL runtime on both Windows 10 and 11. Replace the SDK's
-       Schannel asset at publish time so exactly one msquic.dll is deployed. -->
   <PropertyGroup>
     <QuicRuntime>$(NuGetPackageRoot)/microsoft.native.quic.msquic.openssl/2.5.12/build/native/bin/x64/msquic.dll</QuicRuntime>
   </PropertyGroup>

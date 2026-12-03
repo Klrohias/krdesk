@@ -4,7 +4,7 @@ The cloud platform API lets clients sign in to an account and register devices. 
 
 ## Transport and conventions
 
-- The API path prefix is `/api/v1`. The macOS and Android settings accept a service base URL such as `https://cloud.example.com` or the full API URL ending in `/api/v1`. The local demo defaults to `http://127.0.0.1:8080`. The clients allow HTTP for loopback and private IPv4 addresses for testing. Use a TLS endpoint with a trusted certificate for remote deployments.
+- The API path prefix is `/api/v1`. The macOS, Windows and Android settings accept a service base URL such as `https://cloud.example.com` or the full API URL ending in `/api/v1`. The local demo defaults to `http://127.0.0.1:8080`. The clients allow HTTP for loopback and private IPv4 addresses for testing. Use a TLS endpoint with a trusted certificate for remote deployments.
 - Request and response bodies use UTF-8 JSON. Send `Content-Type: application/json` with requests that have a body. The request body limit is 8 KiB. A `204` response has no body. Timestamps use RFC 3339 in UTC, with optional fractional seconds.
 - Send `Authorization: Bearer <access_token>` with protected requests. Store the token in the platform's credential store and use the server's `expires_at` to determine when it expires. Clear the local token and prompt for sign-in when the session expires or the server returns `401 unauthorized`. Exclude passwords and tokens from logs and diagnostics.
 - Installation IDs and server device IDs use canonical lowercase UUIDv4 strings with hyphens. Both values identify records.
@@ -50,7 +50,7 @@ Demo sessions expire after 24 hours. Each sign-in creates an independent session
 
 1. Generate a random UUIDv4 as the `installation_id`. Persist it for the local installation and reuse it on retries.
 2. After sign-in, call `PUT /devices/installations/{installation_id}` with a body such as `{"name":"Living Room Mac","platform":"macos"}`. After trimming surrounding whitespace, `name` must contain 1–80 Unicode characters and exclude control characters. Valid `platform` values are `macos`, `windows`, `ios`, `ipados`, `android`, `web`, and `other`.
-3. The server resolves the account from the access token and looks up the registration by account and installation ID. The first request creates a separate server device `id`. Repeated requests update the name and platform while preserving `id` and `created_at`. Pass `"preserve_name":true` to use the supplied name only for a new registration. macOS and Android pass this flag when signing in so that a retry keeps the existing device name.
+3. The server resolves the account from the access token and looks up the registration by account and installation ID. The first request creates a separate server device `id`. Repeated requests update the name and platform while preserving `id` and `created_at`. Pass `"preserve_name":true` to use the supplied name only for a new registration. macOS, Windows and Android pass this flag when signing in so that a retry keeps the existing device name.
 
 ```json
 {
@@ -65,7 +65,7 @@ Demo sessions expire after 24 hours. Each sign-in creates an independent session
 
 - The device list contains registrations for the current account, newest first. An empty list returns `{"devices":[]}`. The `updated_at` field records when the registration details were last updated. A future signaling protocol will define online status.
 - To unregister the local installation, delete by `installation_id`. To remove a device from the management UI, delete by the `id` returned in the device list. Repeating a deletion with the same valid ID returns `204`. The server returns the same response for an ID outside the current account and an ID that does not exist.
-- Removing a device deletes its registration record. Registering again after removal creates a new `id`. macOS and Android register the local installation after an explicit sign-in and unregister it before revoking the session during sign-out. Resuming a saved session only fetches the device list, so an installation removed from the management UI stays removed until the user signs in again.
+- Removing a device deletes its registration record. Registering again after removal creates a new `id`. macOS, Windows and Android register the local installation after an explicit sign-in and unregister it before revoking the session during sign-out. Resuming a saved session only fetches the device list, so an installation removed from the management UI stays removed until the user signs in again.
 - Disabling cloud features pauses requests and hides the account and cloud devices. Clients retain the saved session for that API URL and resume it on re-enable while the token remains valid.
 
 ### Device rename

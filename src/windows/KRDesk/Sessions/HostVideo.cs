@@ -1,206 +1,188 @@
-using Proto = KRDesk.Protocol.Protobuf;
-using System.IO;
 using System.Threading.Channels;
-using KRDesk.Desktop;
+using Google.Protobuf;
 using KRDesk.Media;
-using KRDesk.Protocol;
-using KRDesk.Transport;
-using Vortice.MediaFoundation;
+using KRDesk.Network;
+using KRDesk.Platform;
+using DesktopApi = KRDesk.Platform.Desktop;
 
 namespace KRDesk.Sessions;
 
-internal sealed class HostVideo(ISessionConnection link, IControlChannel control, Settings initial, bool fec) : IDisposable
+internal sealed class HostVideo(Peer peer, Settings initial, bool parity, bool followup, ulong origin)
 {
-    private const ulong RecoveryTimeout = 850_000;
-    private readonly Channel<(Settings Value, TaskCompletionSource<Proto.Reply> Completion)> updates = Channel.CreateBounded<(Settings, TaskCompletionSource<Proto.Reply>)>(1);
-    private readonly Lock recoveryState = new();
-    private InputInjector? injector;
-    private Settings settings = initial;
-    private uint generation = 1, sequence;
-    private bool configured;
-    private bool needsKeyframe = true;
-    private FrameRef? waiting;
-    private ulong lastRecovery;
-    private ulong lastForce;
-    private ulong lastPresentation;
-    private readonly Queue<ulong> captureTimes = [];
-    private readonly Queue<(ulong Pts, bool Keyframe, byte[] Payload)> deferred = [];
-    private Exception? audioError;
-    internal InputInjector? Injector => Volatile.Read(ref injector);
-
-    internal async Task<Proto.Reply> Change(Settings value, CancellationToken token)
+    private readonly Channel<Settings> changes = Channel.CreateBounded<Settings>(4);
+    private readonly Channel<FrameRef> replies = Channel.CreateBounded<FrameRef>(new BoundedChannelOptions(4)
     {
-        var completion = new TaskCompletionSource<Proto.Reply>(TaskCreationOptions.RunContinuationsAsynchronously);
-        await updates.Writer.WriteAsync((value, completion), token);
-        return await completion.Task.WaitAsync(token);
+        FullMode = BoundedChannelFullMode.DropOldest
+    });
+    private int keyframeNeeded = 1;
+
+    internal void Change(Settings value)
+    {
+        if (!changes.Writer.TryWrite(value)) throw new IOException("画质请求过于频繁。");
     }
 
-    internal void Request()
-    {
-        lock (recoveryState)
-        {
-            if (waiting is not null) return;
-            needsKeyframe = true;
-            deferred.Clear();
-        }
-    }
+    internal void Request() => Interlocked.Exchange(ref keyframeNeeded, 1);
+    internal void Acknowledge(FrameRef value) => replies.Writer.TryWrite(value);
 
-    internal void Acknowledge(FrameRef reference)
+    internal async Task Run(ScreenFrames screen, CancellationToken token)
     {
-        lock (recoveryState)
-        {
-            if (waiting != reference) return;
-            waiting = null;
-            link.CancelRecovery();
-        }
-    }
-
-    internal void Run(CancellationToken token)
-    {
-        using var timer = new MultimediaTimer();
-        using var capture = new DesktopCapture();
-        var origin = Wire.Now;
-        var encoder = HardwareH264.Open(capture.Gpu, true, capture.Width, capture.Height, settings);
+        var quality = initial;
+        uint generation = 1, sequence = 0;
+        bool freshEncoder = true;
+        byte[][]? announced = null;
+        int failedKeyframes = 0, followupFrames = 0;
+        ulong next = Records.Now, lastImage = 0;
+        byte[]? last = null;
+        VideoCodec? encoder = new(true, screen.Width, screen.Height, quality);
         try
         {
-            using var converter = new GpuBlit(capture.Gpu, (uint)capture.Bounds.Width, (uint)capture.Bounds.Height, capture.Width, capture.Height);
-            using var audio = new AudioCapture(origin, packet =>
-            {
-                if (!token.IsCancellationRequested && WindowsDesktop.Available()) link.SendAudio(packet);
-            }, error => Interlocked.CompareExchange(ref audioError, error, null));
-            Volatile.Write(ref injector, new InputInjector(capture.Bounds));
-            var next = origin;
-            var lastDesktopCheck = origin;
-            var lastChange = origin;
             while (!token.IsCancellationRequested)
             {
-                var now = Wire.Now;
-                if (now - lastDesktopCheck >= 25_000)
+                if (!DesktopApi.Available()) throw new DesktopUnavailableException();
+                if (changes.Reader.TryRead(out var candidate))
                 {
-                    if (!WindowsDesktop.Available()) throw new IOException("Windows 桌面已锁定或已切换到 UAC 安全桌面。");
-                    lastDesktopCheck = now;
-                }
-                if (Volatile.Read(ref audioError) is { } failure) throw new IOException("系统音频采集失败。", failure);
-                if (updates.Reader.TryRead(out var update)) Apply(update, capture, ref encoder);
-                lock (recoveryState) FlushDeferred();
-                if (capture.Poll(2)) lastChange = Wire.Now;
-                var currentEncoder = encoder;
-                encoder.Pump(sample => Encoded(sample, currentEncoder, capture));
-                now = Wire.Now;
-                if (now < next) continue;
-                var period = 1_000_000UL / settings.Fps;
-                next = now - next >= period ? now + period : next + period;
-                bool force, requesting;
-                lock (recoveryState)
-                {
-                    if (waiting is not null && now - lastRecovery < RecoveryTimeout) continue;
-                    if (waiting is not null)
+                    var result = Result.InvalidSettings;
+                    if (Records.Valid(candidate))
                     {
-                        waiting = null;
-                        needsKeyframe = true;
-                        deferred.Clear();
-                        link.CancelRecovery();
+                        if (candidate.Equals(quality)) result = Result.Accepted;
+                        else
+                        {
+                            VideoCodec? replacement = null;
+                            try { replacement = new(true, screen.Width, screen.Height, candidate); }
+                            catch (Exception error) when (error is IOException or System.Runtime.InteropServices.COMException or SharpGen.Runtime.SharpGenException) { }
+                            if (replacement is not null)
+                            {
+                                encoder.Dispose();
+                                encoder = replacement;
+                                quality = candidate;
+                                generation++;
+                                sequence = 0;
+                                announced = null;
+                                freshEncoder = true;
+                                Request();
+                                result = Result.Accepted;
+                            }
+                        }
                     }
-                    requesting = needsKeyframe;
-                    force = requesting && (lastForce == 0 || now - lastForce >= 65_000);
+                    await peer.Write(ControlType.SettingsResult, new Reply { Result = result, Settings = quality }, token);
                 }
-                if (!capture.HasFrame || !encoder.CanAccept || !requesting && lastChange <= lastPresentation && now - lastPresentation < 200_000) continue;
-                using var texture = capture.MakeNv12(converter);
-                if (encoder.Encode(texture, now - origin, settings.Fps, force))
+
+                ulong now = Records.Now;
+                if (now < next)
                 {
-                    captureTimes.Enqueue(now - origin);
-                    lastPresentation = now;
-                    if (force) lastForce = now;
+                    await Task.Delay(TimeSpan.FromMicroseconds(next - now), token);
+                    continue;
+                }
+                ulong period = 1_000_000 / quality.Fps;
+                next = Math.Max(now, next) + period;
+
+                bool force = Interlocked.Exchange(ref keyframeNeeded, 0) != 0;
+                if (force && (!freshEncoder || failedKeyframes != 0))
+                {
+                    encoder.Dispose();
+                    encoder = new(true, screen.Width, screen.Height, quality);
+                    freshEncoder = true;
+                }
+
+                var pixels = screen.Read();
+                bool changed = last is null || !pixels.AsSpan().SequenceEqual(last);
+                if (!force && !changed && followupFrames == 0 && now - lastImage < 500_000) continue;
+                if (changed)
+                {
+                    last ??= new byte[pixels.Length];
+                    pixels.CopyTo(last, 0);
+                }
+                if (encoder.Submit(pixels, now - origin, quality.Fps))
+                {
+                    lastImage = now;
+                    if (followupFrames > 0) followupFrames--;
+                }
+                else if (force) Request();
+                while (encoder.Read() is { } output)
+                {
+                    var encoded = Avc.FromEncoder(output.Data);
+                    if (freshEncoder && !encoded.Keyframe)
+                    {
+                        if (++failedKeyframes >= 4) throw new IOException("H.264 编码器未产生关键帧。");
+                        Request();
+                        break;
+                    }
+                    failedKeyframes = 0;
+                    if (freshEncoder)
+                    {
+                        var parameters = encoded.Parameters;
+                        if (!HasParameters(parameters)) parameters = encoder.Parameters();
+                        if (!HasParameters(parameters)) throw new IOException("H.264 编码器未提供 SPS/PPS。");
+                        parameters = parameters.Where(nal => (nal[0] & 31) is 7 or 8).ToArray();
+                        if (announced is null || announced.Length != parameters.Length ||
+                            !announced.Zip(parameters).All(pair => pair.First.AsSpan().SequenceEqual(pair.Second)))
+                        {
+                            if (announced is not null) { generation++; sequence = 0; }
+                            var config = new VideoConfig { Generation = generation, Codec = Codec.H264, Width = (uint)screen.Width, Height = (uint)screen.Height };
+                            config.ParameterSets.AddRange(parameters.Select(ByteString.CopyFrom));
+                            await peer.Write(ControlType.VideoConfig, config, token);
+                            announced = parameters;
+                        }
+                    }
+                    freshEncoder = false;
+
+                    var frame = new VideoUnit(generation, sequence++, output.Timestamp, encoded.Keyframe, encoded.Payload);
+                    if (frame.Keyframe)
+                    {
+                        if (await Recover(frame, quality.Bitrate, token))
+                        {
+                            if (followup) followupFrames = 4;
+                        }
+                        else Request();
+                    }
+                    else if (!await SendFrame(frame, token)) Request();
                 }
             }
         }
-        finally { encoder.Shutdown(); }
+        finally { encoder?.Dispose(); }
     }
 
-    private void Apply((Settings Value, TaskCompletionSource<Proto.Reply> Completion) update, DesktopCapture capture, ref HardwareH264 encoder)
-    {
-        if (!update.Value.Supported)
-        {
-            Complete(Result.InvalidSettings);
-            return;
-        }
-        if (update.Value != settings)
-        {
-            HardwareH264 replacement;
-            try { replacement = HardwareH264.Open(capture.Gpu, true, capture.Width, capture.Height, update.Value); }
-            catch
-            {
-                Complete(Result.InvalidSettings);
-                return;
-            }
-            encoder.Shutdown();
-            encoder = replacement;
-            lock (recoveryState)
-            {
-                settings = update.Value;
-                generation++;
-                sequence = 0;
-                configured = false;
-                captureTimes.Clear();
-                deferred.Clear();
-                needsKeyframe = true;
-                lastForce = 0;
-                waiting = null;
-                link.CancelRecovery();
-            }
-        }
-        Complete(Result.Accepted);
+    private static bool HasParameters(byte[][] units) => units.Any(nal => nal.Length > 1 && (nal[0] & 31) == 7)
+        && units.Any(nal => nal.Length > 1 && (nal[0] & 31) == 8);
 
-        void Complete(Result result) => update.Completion.TrySetResult(new()
-        {
-            Result = result,
-            Settings = ControlPayload.EncodeSettings(settings)
-        });
-    }
-
-    private void Encoded(IMFSample sample, HardwareH264 encoder, DesktopCapture capture)
+    private async Task<bool> Recover(VideoUnit frame, uint bitrate, CancellationToken token)
     {
-        if (!captureTimes.TryDequeue(out var pts)) return;
-        var encoded = H264.ParseEncoder(HardwareH264.CompressedBytes(sample));
-        lock (recoveryState)
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromMilliseconds(850) + TimeSpan.FromSeconds(frame.Data.Length * 8.0 / bitrate));
+        var transfer = peer.SendRecovery(frame, deadline.Token);
+        var match = MatchingReply();
+        try
         {
-            FlushDeferred();
-            if (waiting is not null)
-            {
-                // At most four samples were in the encoder when it emitted the recovery frame.
-                deferred.Enqueue((pts, encoded.Idr, encoded.AccessUnit));
-                return;
-            }
-            if (needsKeyframe && !encoded.Idr) return;
-            if (!configured)
-            {
-                var parameterSets = H264.ValidParameters(encoded.Parameters) ? encoded.Parameters : encoder.Parameters();
-                if (!H264.ValidParameters(parameterSets)) throw new IOException("硬件编码器未提供有效的 H.264 SPS/PPS。");
-                control.Send(Message.VideoConfig, new VideoConfig(generation, Wire.H264, capture.Width, capture.Height, parameterSets));
-                configured = true;
-            }
-            Send(pts, encoded.Idr, encoded.AccessUnit);
+            var finished = await Task.WhenAny(transfer, match);
+            if (finished == transfer) await transfer;
+            await match;
+            return true;
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested) { return false; }
+        catch (IOException) when (!peer.Closed.IsCompleted) { return false; }
+        finally
+        {
+            await deadline.CancelAsync();
+            try { await Task.WhenAll(transfer, match); }
+            catch (Exception error) when (error is OperationCanceledException or IOException) { }
+        }
+
+        async Task MatchingReply()
+        {
+            while (!frame.Reference.Equals(await replies.Reader.ReadAsync(deadline.Token))) { }
         }
     }
 
-    private void FlushDeferred()
+    private async Task<bool> SendFrame(VideoUnit frame, CancellationToken token)
     {
-        while (waiting is null && !needsKeyframe && deferred.TryDequeue(out var frame)) Send(frame.Pts, frame.Keyframe, frame.Payload);
-        if (needsKeyframe) deferred.Clear();
-    }
-
-    private void Send(ulong pts, bool keyframe, byte[] payload)
-    {
-        var frame = new Frame(new(generation, sequence++), pts, keyframe, payload);
-        if (keyframe)
+        var packets = Packets.Fragment(frame, peer.DatagramLimit, parity);
+        if (packets.Count == 0) return false;
+        // A bounded burst keeps a lost or rescheduled frame from filling the unreliable queue.
+        foreach (var burst in packets.Chunk(64))
         {
-            link.SendRecovery(frame);
-            waiting = frame.Ref;
-            lastRecovery = Wire.Now;
-            needsKeyframe = false;
+            var accepted = await Task.WhenAll(burst.Select(packet => peer.SendDatagram(packet, token)));
+            if (accepted.Contains(false)) return false;
         }
-        else if (!link.SendVideo(frame, fec)) needsKeyframe = true;
+        return true;
     }
-
-    public void Dispose() => updates.Writer.TryComplete();
 }

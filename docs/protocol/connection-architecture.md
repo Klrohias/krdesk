@@ -14,13 +14,13 @@ The control stream carries Protobuf records. Video shards, Opus packets and poin
 ## Platform boundaries
 
 - macOS viewer and host sessions consume `SessionConnection`. `DirectQUICConnections` supplies the viewer connection and `QUICListener` supplies the host connection. Another provider hands an incoming connection to `HostController.accept`.
-- Windows `ViewerSession.Open` takes a `ConnectSession` delegate. `HostServer` can run without constructing a listener and accepts `ISessionConnection` through `AcceptConnection`.
+- Windows `Viewer.Connect` takes a connection factory. `DirectConnection` establishes TLS, and `Peer` implements the session channels. The direct host listener passes a peer and its admission source to the session handler.
 - Android `Session` takes a `SessionConnector` and consumes its `SessionConnection`. The current connector uses Kwik and verifies the pinned identity before returning the control channel.
 
 ## Connection lifecycle
 
 1. Complete TLS before opening application streams. Fingerprint discovery completes the handshake and opens no application stream. A subsequent session verifies the accepted P-256 public key fingerprint during TLS.
-2. The viewer opens bidirectional stream 0 and writes `krdesk/1`. The host admits the first client-initiated bidirectional stream with the preface. The connection publishes readiness after the control stream and the negotiated DATAGRAM path are usable.
+2. The viewer opens bidirectional stream 0 and writes `krdesk/1`. The host admits the first client-initiated bidirectional stream with the preface. Use the stream and preface to start the control handshake. Send media and pointer datagrams within the negotiated DATAGRAM limit, which the backend can publish independently of control-stream readiness.
 3. Route subsequent server-initiated unidirectional streams to the viewer's recovery receiver. Bound concurrent recovery readers and retire each completed, reset or discarded stream. QUIC's `MAX_STREAMS` limit is cumulative. Use the backend's credit management to replenish the receive window as streams retire.
 4. Queue reliable control writes in order and bound unreliable traffic independently. Finish final control records with a stream FIN, with a bounded drain during shutdown. A failed recovery transfer releases its slot while the session continues. A control or connection failure ends the session and completes pending operations.
 
@@ -30,7 +30,7 @@ Apple implements these rules with Network.framework. The dialer starts its `NWCo
 
 Windows uses the `Meziantou.Framework.MsQuic` NuGet API for QUIC streams, DATAGRAM and certificate validation. The C# connection owns the control writer, bounded media delivery and recovery tasks. NuGet supplies the OpenSSL MsQuic runtime for Windows 10 and 11.
 
-`src/apple/Checks/run.sh transport --load` and `dotnet run --project src/windows/Checks -- --load` exercise connection setup, DATAGRAM traffic and repeated recovery streams. The Apple check also repeats admission and close against one listener.
+`src/apple/Checks/run.sh transport --load` and `dotnet run --project src/windows/Checks -- --transport` exercise connection setup, DATAGRAM traffic and repeated recovery streams. Both checks repeat connections against one listener.
 
 ## Additional reliable channels
 

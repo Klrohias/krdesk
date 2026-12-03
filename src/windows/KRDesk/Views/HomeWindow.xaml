@@ -1,0 +1,118 @@
+<Window x:Class="KRDesk.Views.HomeWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:views="clr-namespace:KRDesk.Views"
+        Title="krdesk" Width="950" Height="635" MinWidth="715" MinHeight="490"
+        WindowStartupLocation="CenterScreen" Background="#F3F6FB" FontSize="14" Closing="WindowClosing">
+    <Grid>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="176"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+        <Border Background="#E7EEF8" BorderBrush="{StaticResource Edge}" BorderThickness="0,0,1,0">
+            <StackPanel Margin="16,25">
+                <TextBlock Text="krdesk" FontSize="27" FontWeight="Bold" Margin="12,0,0,26"/>
+                <ListBox x:Name="Navigation" SelectedIndex="0" SelectionChanged="NavigationChanged" BorderThickness="0" Background="Transparent">
+                    <ListBoxItem Content="远程协助" Padding="13,10" Margin="0,0,0,5"/>
+                    <ListBoxItem Content="设备" Padding="13,10" Margin="0,0,0,5"/>
+                    <ListBoxItem Content="设置" Padding="13,10"/>
+                </ListBox>
+            </StackPanel>
+        </Border>
+        <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <Grid Margin="28,24">
+                <StackPanel x:Name="Assistance">
+                    <TextBlock Text="远程协助" FontSize="28" FontWeight="SemiBold" Margin="0,0,0,18"/>
+                    <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+                        <StackPanel>
+                            <TextBlock Text="连接远程设备" FontSize="19" FontWeight="SemiBold" Margin="0,0,0,14"/>
+                            <Grid>
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="86"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                <StackPanel Margin="0,0,10,0">
+                                    <TextBlock Text="设备地址" Margin="0,0,0,5"/>
+                                    <TextBox x:Name="RemoteHost" AutomationProperties.Name="设备地址"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Margin="0,0,10,0">
+                                    <TextBlock Text="UDP 端口" Margin="0,0,0,5"/>
+                                    <TextBox x:Name="RemotePort" Text="47321" AutomationProperties.Name="设备 UDP 端口"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock Text="验证码" Margin="0,0,0,5"/>
+                                    <PasswordBox x:Name="RemoteCode" AutomationProperties.Name="远程验证码"/>
+                                </StackPanel>
+                            </Grid>
+                            <WrapPanel Margin="0,14,0,0">
+                                <Button x:Name="ConnectButton" Style="{StaticResource PrimaryButton}" Click="Connect" Content="连接"/>
+                                <Button x:Name="ForgetButton" Margin="8,0,0,0" Click="ForgetEntered" Content="忘记设备指纹"/>
+                            </WrapPanel>
+                            <TextBlock x:Name="ConnectStatus" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,9,0,0"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Text="允许接入本机" FontSize="19" FontWeight="SemiBold"/>
+                            <TextBlock x:Name="HostStatus" Text="接入已关闭" TextWrapping="Wrap" Margin="0,6,0,13" Foreground="{StaticResource Muted}"/>
+                            <WrapPanel x:Name="HostOptions">
+                                <StackPanel Width="90" Margin="0,0,10,8">
+                                    <TextBlock Text="监听端口" Margin="0,0,0,5"/>
+                                    <TextBox x:Name="ListenPort" Text="47321" AutomationProperties.Name="本机 UDP 端口"/>
+                                </StackPanel>
+                                <StackPanel Width="136" Margin="0,0,10,8">
+                                    <TextBlock Text="验证码模式" Margin="0,0,0,5"/>
+                                    <ComboBox x:Name="CodeModePicker" SelectedIndex="0" SelectionChanged="ModeChanged">
+                                        <ComboBoxItem Content="临时验证码"/><ComboBoxItem Content="固定验证码"/><ComboBoxItem Content="临时或固定"/>
+                                    </ComboBox>
+                                </StackPanel>
+                                <StackPanel x:Name="FixedPanel" Width="178" Margin="0,0,0,8" Visibility="Collapsed">
+                                    <TextBlock Text="设置或更新固定验证码" Margin="0,0,0,5"/>
+                                    <PasswordBox x:Name="FixedCode" AutomationProperties.Name="固定验证码"/>
+                                </StackPanel>
+                            </WrapPanel>
+                            <StackPanel x:Name="CodePanel" Orientation="Horizontal" Visibility="Collapsed" Margin="0,4,0,12">
+                                <TextBlock Text="临时验证码" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                <TextBox x:Name="TemporaryCode" IsReadOnly="True" FontFamily="Consolas" FontSize="19" Width="122"/>
+                                <Button Content="复制" Click="CopyCode" Margin="8,0,0,0"/>
+                            </StackPanel>
+                            <WrapPanel Margin="0,7,0,0">
+                                <Button x:Name="HostButton" Style="{StaticResource PrimaryButton}" Click="ToggleHosting" Content="开启接入"/>
+                                <Button x:Name="DisconnectHost" Content="断开会话" Click="DisconnectGuest" IsEnabled="False" Margin="8,0,0,0"/>
+                                <Button Content="查看本机设备指纹" Click="ShowFingerprint" Margin="8,0,0,0"/>
+                            </WrapPanel>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+                <StackPanel x:Name="Devices" Visibility="Collapsed">
+                    <TextBlock Text="设备" FontSize="28" FontWeight="SemiBold" Margin="0,0,0,18"/>
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Text="最近连接" FontSize="19" FontWeight="SemiBold" Margin="0,0,0,12"/>
+                            <TextBlock x:Name="EmptyDevices" Text="暂无连接记录。" Margin="0,0,0,10"/>
+                            <ListBox x:Name="DeviceList" MaxHeight="325" MouseDoubleClick="ChooseDevice">
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <StackPanel Margin="6,5">
+                                            <TextBlock Text="{Binding}" FontWeight="SemiBold"/>
+                                            <TextBlock Text="{Binding ConnectedAt, StringFormat='{}{0:yyyy-MM-dd HH:mm}'}" Foreground="{StaticResource Muted}"/>
+                                        </StackPanel>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                            <WrapPanel Margin="0,12,0,0">
+                                <Button Content="使用此地址" Click="ChooseDevice"/>
+                                <Button Content="移除并忘记指纹" Margin="8,0,0,0" Click="ForgetSelected"/>
+                            </WrapPanel>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+                <StackPanel x:Name="SettingsPage" Visibility="Collapsed">
+                    <TextBlock Text="设置" FontSize="28" FontWeight="SemiBold" Margin="0,0,0,18"/>
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Text="默认远程画质" FontSize="19" FontWeight="SemiBold" Margin="0,0,0,12"/>
+                            <views:QualityPicker x:Name="DefaultQuality"/>
+                            <Button Content="保存" HorizontalAlignment="Left" Click="SaveQuality" Margin="0,12,0,0"/>
+                            <TextBlock x:Name="QualityStatus" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,9,0,0"/>
+                        </StackPanel>
+                    </Border>
+                    <views:CloudPanel Margin="0,14,0,0"/>
+
+                </StackPanel>
+            </Grid>
+        </ScrollViewer>
+    </Grid>
+</Window>
