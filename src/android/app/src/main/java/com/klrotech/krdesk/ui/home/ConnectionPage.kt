@@ -1,64 +1,133 @@
 package com.klrotech.krdesk.ui.home
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.klrotech.krdesk.cloud.CloudModel
+import com.klrotech.krdesk.device.Endpoint
+import com.klrotech.krdesk.device.RemoteTarget
 import com.klrotech.krdesk.ui.components.HomeHeading
 import com.klrotech.krdesk.ui.components.PrimaryButton
 import com.klrotech.krdesk.ui.components.QualityDialog
-import com.klrotech.krdesk.viewer.ViewerModel
+import com.klrotech.krdesk.viewer.ViewerPreferences
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextField
+import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.icons.useful.Delete
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
-internal fun ConnectionPage(model: ViewerModel) {
+internal fun ConnectionPage(
+    address: String,
+    editAddress: (String) -> Unit,
+    preferences: ViewerPreferences,
+    history: List<Endpoint>,
+    cloud: CloudModel,
+    refreshHistory: () -> Unit,
+    openSession: (RemoteTarget) -> Unit,
+) {
     val focus = LocalFocusManager.current
+    val scope = rememberCoroutineScope()
+    val scroll = rememberScrollState()
+    val colors = MiuixTheme.colorScheme
     var editingQuality by remember { mutableStateOf(false) }
+    var quality by remember { mutableStateOf(preferences.quality) }
+    var inputError by remember(address) { mutableStateOf<String?>(null) }
+    var credentialError by remember { mutableStateOf<String?>(null) }
+    var pendingRemoval by remember { mutableStateOf<Endpoint?>(null) }
+    var trustRevision by remember { mutableIntStateOf(0) }
+    val endpoint = remember(address) { Endpoint.parse(address) }
+    val remembered = remember(endpoint, trustRevision, history) { endpoint?.let(preferences::pin) != null }
+
+    fun forget(endpoint: Endpoint, removeHistory: Boolean) {
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { runCatching { preferences.forget(endpoint, removeHistory) } }
+            credentialError = result.exceptionOrNull()?.localizedMessage
+            trustRevision++
+            refreshHistory()
+        }
+    }
+
+    fun connect() {
+        focus.clearFocus()
+        credentialError = null
+        val value = address.trim()
+        if (value.isNotEmpty() && value.all { it in '0'..'9' }) {
+            val target = RemoteTarget.DeviceId.parse(value)
+            when {
+                target == null -> inputError = "请输入有效的 9 位设备 ID。"
+                cloud.connection == null -> inputError = "请先登录支持直连的云平台。"
+                cloud.localDevice?.publicId == target -> inputError = "不能连接本机。"
+                else -> openSession(target)
+            }
+        } else if (endpoint != null) {
+            openSession(RemoteTarget.Direct(endpoint))
+        } else {
+            inputError = "请输入有效的远程地址，例如 127.0.0.1:47321。"
+        }
+    }
+
     Box(Modifier.fillMaxSize().imePadding(), contentAlignment = Alignment.TopCenter) {
         Column(
-            Modifier.widthIn(max = 620.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(22.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
+            Modifier.widthIn(max = 620.dp).fillMaxWidth().verticalScroll(scroll).padding(22.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             HomeHeading("远程协助")
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("连接到设备", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-                    TextField(model.host, { model.host = it }, label = "IP 地址或主机名", singleLine = true,
-                        modifier = Modifier.fillMaxWidth(), enabled = !model.discovering)
-                    TextField(model.port, { model.port = it }, label = "UDP 端口", singleLine = true,
-                        modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        enabled = !model.discovering)
-                    TextField(model.code, { model.code = it }, label = "访问验证码", singleLine = true,
-                        modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        visualTransformation = PasswordVisualTransformation(), enabled = !model.discovering)
-                    if (model.remembered) {
+                    Text("发起远程连接", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                    TextField(address, editAddress, label = if (cloud.enabled) "设备 ID 或远程地址" else "远程地址",
+                        singleLine = true, modifier = Modifier.fillMaxWidth(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
+                        keyboardActions = KeyboardActions(onGo = { connect() }))
+                    if (remembered && endpoint != null) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("设备已信任", Modifier.weight(1f))
-                            Button(onClick = model::forget, enabled = !model.discovering) { Text("忘记设备") }
+                            Button(onClick = { forget(endpoint, removeHistory = false) }) { Text("忘记设备") }
                         }
                     }
-                    if (model.error.isNotEmpty()) Text(model.error, color = MiuixTheme.colorScheme.error)
-                    PrimaryButton(
-                        if (model.discovering) "取消连接" else "连接",
-                        Modifier.fillMaxWidth(),
-                    ) {
-                        focus.clearFocus()
-                        if (model.discovering) model.disconnect() else model.connect()
+                    (inputError ?: credentialError)?.let { Text(it, color = colors.error) }
+                    PrimaryButton("连接", Modifier.fillMaxWidth(), enabled = address.isNotBlank(), action = ::connect)
+                }
+            }
+            Text("最近连接", fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 4.dp))
+            if (history.isEmpty()) {
+                Text("暂无连接记录", color = colors.onSurfaceSecondary, modifier = Modifier.padding(start = 4.dp))
+            } else {
+                Card(Modifier.fillMaxWidth()) {
+                    Column {
+                        history.forEach { entry ->
+                            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text(entry.label, Modifier.weight(1f).clickable {
+                                    editAddress(entry.label)
+                                    scope.launch { scroll.animateScrollTo(0) }
+                                }.padding(12.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                IconButton(onClick = { pendingRemoval = entry }, modifier = Modifier.size(48.dp)) {
+                                    Icon(MiuixIcons.Useful.Delete, contentDescription = "移除 " + entry.label, tint = colors.onSurfaceSecondary)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -66,29 +135,33 @@ internal fun ConnectionPage(model: ViewerModel) {
                 Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("远程画质", fontWeight = FontWeight.SemiBold)
-                        Text("${model.quality.bitrate / 1_000_000.0} Mbps · ${model.quality.fps} fps")
+                        Text("${quality.bitrate / 1_000_000.0} Mbps · ${quality.fps} fps")
                     }
                     Button(onClick = { editingQuality = true }) { Text("调整") }
                 }
             }
         }
     }
-    model.pendingTrust?.let { prompt ->
-        Dialog(onDismissRequest = model::disconnect) {
+    pendingRemoval?.let { entry ->
+        Dialog(onDismissRequest = { pendingRemoval = null }) {
             Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    Text("信任这台远程设备？", fontSize = 21.sp, fontWeight = FontWeight.Bold)
-                    Text(prompt.endpoint.label)
-                    Text("与被控端 krdesk 显示的 SHA-256 指纹核对后，确认发送验证码。")
-                    Text(prompt.fingerprint.chunked(4).chunked(4).joinToString("\n") { it.joinToString(" ") },
-                        fontFamily = FontFamily.Monospace)
+                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("移除近期连接？", fontSize = 21.sp, fontWeight = FontWeight.Bold)
+                    Text(entry.label)
+                    Text("移除此记录也会清除该地址的信任和验证码。", color = colors.onSurfaceSecondary)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-                        Button(onClick = model::disconnect) { Text("取消") }
-                        PrimaryButton("信任并连接", action = model::confirmTrust)
+                        Button(onClick = { pendingRemoval = null }) { Text("取消") }
+                        Button(onClick = {
+                            pendingRemoval = null
+                            forget(entry, removeHistory = true)
+                        }) { Text("移除", color = colors.error) }
                     }
                 }
             }
         }
     }
-    if (editingQuality) QualityDialog(model.quality, { editingQuality = false }) { model.quality = it }
+    if (editingQuality) QualityDialog(quality, { editingQuality = false }) {
+        quality = it
+        preferences.quality = it
+    }
 }

@@ -50,10 +50,11 @@ Tap or drag on the remote desktop to control it. Long-press or tap with two fing
 
 Open `src/android` in Android Studio with JDK 17+ and Android SDK 36 installed. Run `./gradlew :app:assembleDebug :app:testDebugUnitTest` from that directory. The APK is written to `app/build/outputs/apk/debug/app-debug.apk` and runs on Android 14 or later.
 
-The Kotlin and Miuix Compose app acts as the viewer. Connect to an enabled macOS host using its address, UDP port and access code. Compare the SHA-256 fingerprint on first connection.
+The Kotlin and Miuix Compose app acts as the viewer. Enter a remote address such as `192.168.1.20:47321` or, after signing in to the cloud platform, a shareable device ID. The viewer requests the access code in the remote session. Compare the SHA-256 fingerprint on the first direct IP connection.
 
-- **设备列表** shows devices after a successful connection, with the most recently connected at the top. Tap a device to fill its address and port in **远程协助**. Deleting it also removes its trusted fingerprint.
-- **远程协助** contains the connection form and stream quality settings. Open **我的 → 设置** to configure the cloud platform. **我的** shows the sign-in entry or the signed-in account when cloud features are enabled and an API URL is configured.
+- **设备列表** shows devices registered to the current cloud account. Tap the wallpaper to connect using same-account access, or tap the name to open the device details.
+- **远程协助** contains the connection form, recently connected addresses, and stream quality settings. Tap a recent address to fill the form. Removing it also removes its trusted fingerprint and any remembered access code.
+- Open **我的 → 设置** to configure the cloud platform. **我的** shows the sign-in entry or the signed-in account when cloud features are enabled and an API URL is configured.
 
 Tap the floating button in the full-screen viewer to open the side menu. Drag the button to reposition it or move it to the opposite edge. The menu holds input mode, keyboard, stream quality, audio and disconnect controls.
 
@@ -68,4 +69,4 @@ The wire protocol and fixtures live in [docs/protocol](docs/protocol/krdesk-1.md
 
 Run the [Go cloud demo](src/cloud-platform-demo/README.md) to create an account and manage device registrations in the browser. The [cloud platform protocol](docs/protocol/cloud-platform.md) documents the client-facing HTTP API.
 
-On the host Mac, enable **允许同账号设备控制本机** under **设置 → 高级设置 → 云平台**. On a signed-in Mac or Android viewer, choose **连接** next to the host in the cloud device list. For cross-network connections, deploy the cloud API behind HTTPS and advertise a reachable UDP STUN server. See the [P2P protocol](docs/protocol/p2p.md).
+On the host Mac, enable **允许同账号设备连接本机** under **设置 → 高级设置 → 云平台**. On a signed-in Mac or Android viewer, choose the host from the account's device list and select **进入桌面**. For cross-network connections, deploy the cloud API behind HTTPS and advertise a reachable UDP STUN server. See the [P2P protocol](docs/protocol/p2p.md).

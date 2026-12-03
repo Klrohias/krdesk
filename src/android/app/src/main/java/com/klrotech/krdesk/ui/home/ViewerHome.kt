@@ -11,14 +11,16 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.unit.dp
 import com.klrotech.krdesk.R
+import com.klrotech.krdesk.cloud.CloudDevice
 import com.klrotech.krdesk.cloud.CloudModel
+import com.klrotech.krdesk.device.Endpoint
+import com.klrotech.krdesk.device.RemoteTarget
 import com.klrotech.krdesk.ui.components.HomeHeading
-import com.klrotech.krdesk.ui.session.RemoteDesktop
-import com.klrotech.krdesk.viewer.ViewerModel
+import com.klrotech.krdesk.viewer.ViewerPreferences
+import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.NavigationBar
 import top.yukonga.miuix.kmp.basic.NavigationItem
 import top.yukonga.miuix.kmp.basic.Scaffold
-import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.icons.useful.Personal
@@ -26,25 +28,28 @@ import top.yukonga.miuix.kmp.icon.icons.useful.Personal
 private enum class HomeTab { DEVICES, ASSISTANCE, PROFILE }
 
 @Composable
-internal fun ViewerHome(model: ViewerModel, cloud: CloudModel, openSettings: () -> Unit, openAccount: () -> Unit) {
+internal fun ViewerHome(
+    preferences: ViewerPreferences,
+    history: List<Endpoint>,
+    cloud: CloudModel,
+    refreshHistory: () -> Unit,
+    openSession: (RemoteTarget) -> Unit,
+    openDevice: (CloudDevice) -> Unit,
+    openSettings: () -> Unit,
+    openAccount: () -> Unit,
+) {
     var tab by rememberSaveable { mutableStateOf(HomeTab.DEVICES) }
-    if (model.active) {
-        RemoteDesktop(model)
-        return
-    }
+    var address by rememberSaveable { mutableStateOf(preferences.lastAddress) }
     val focus = LocalFocusManager.current
     val devicesIcon = ImageVector.vectorResource(R.drawable.ic_devices)
     val assistanceIcon = ImageVector.vectorResource(R.drawable.ic_assistance)
     fun navigate(target: HomeTab) {
         if (target == tab) return
         focus.clearFocus()
-        if (model.discovering) model.disconnect()
         tab = target
     }
 
-    BackHandler(model.discovering || tab != HomeTab.DEVICES) {
-        if (model.discovering) model.disconnect() else navigate(HomeTab.DEVICES)
-    }
+    BackHandler(tab != HomeTab.DEVICES) { navigate(HomeTab.DEVICES) }
     Scaffold(
         bottomBar = {
             NavigationBar(
@@ -60,8 +65,12 @@ internal fun ViewerHome(model: ViewerModel, cloud: CloudModel, openSettings: () 
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
             when (tab) {
-                HomeTab.DEVICES -> DeviceList(model, cloud, devicesIcon, openAssistance = { navigate(HomeTab.ASSISTANCE) })
-                HomeTab.ASSISTANCE -> ConnectionPage(model)
+                HomeTab.DEVICES -> DeviceList(cloud, openAccount, openDevice) {
+                    openSession(RemoteTarget.AccountDevice(it.id))
+                }
+                HomeTab.ASSISTANCE -> ConnectionPage(
+                    address, { address = it }, preferences, history, cloud, refreshHistory, openSession,
+                )
                 HomeTab.PROFILE -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
                     Column(Modifier.widthIn(max = 620.dp).fillMaxWidth().padding(22.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)) {

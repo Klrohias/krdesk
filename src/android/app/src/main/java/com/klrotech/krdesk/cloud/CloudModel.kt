@@ -5,6 +5,7 @@ import android.os.Build
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.klrotech.krdesk.security.EncryptedPreferences
 import java.net.URI
 import java.time.Instant
 import java.util.UUID
@@ -18,7 +19,9 @@ import org.json.JSONObject
 
 internal class CloudModel(context: Context, private val scope: CoroutineScope) {
     private val preferences = context.getSharedPreferences("cloud", Context.MODE_PRIVATE)
-    private val credentials = CloudCredentials(context.getSharedPreferences("cloud_credentials", Context.MODE_PRIVATE))
+    private val credentials = EncryptedPreferences(
+        context.getSharedPreferences("cloud_credentials", Context.MODE_PRIVATE), "krdesk-cloud-v1", "session:",
+    )
     private val installation = preferences.getString("installation", null)?.let(UUID::fromString) ?: UUID.randomUUID().also {
         preferences.edit().putString("installation", it.toString()).apply()
     }
@@ -46,6 +49,15 @@ internal class CloudModel(context: Context, private val scope: CoroutineScope) {
             return CloudConnection(url, active.token, installation).takeIf { it.available }
         }
     val localDevice get() = devices.firstOrNull { it.installation == installation }
+
+    fun connectionIssue(device: CloudDevice): String? = when {
+        device.id == localDevice?.id -> "这是本机"
+        !device.supportsHosting -> "此设备不支持被控"
+        !device.online -> "设备离线"
+        !device.allowsAccountAccess -> "对方未允许同账号设备连接"
+        connection == null -> "当前云平台地址不支持直连"
+        else -> null
+    }
 
     init { restore() }
 
@@ -117,7 +129,18 @@ internal class CloudModel(context: Context, private val scope: CoroutineScope) {
         perform { api, _ ->
             val updated = api.rename(device.id, name, token)
             currentCoroutineContext().ensureActive()
-            devices = devices.map { if (it.id == updated.id) updated else it }
+            devices = devices.map { if (it.id == updated.id) updated.copy(
+                online = it.online, allowsAccountAccess = it.allowsAccountAccess,
+            ) else it }
+        }
+    }
+
+    fun delete(device: CloudDevice) {
+        val token = session?.token ?: return
+        perform { api, _ ->
+            api.delete(device.id, token)
+            currentCoroutineContext().ensureActive()
+            devices = devices.filterNot { it.id == device.id }
         }
     }
 

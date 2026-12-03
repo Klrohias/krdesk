@@ -1,6 +1,6 @@
 # Peer-to-peer connections
 
-A macOS, Windows, or Android viewer can connect from the device list to a macOS or Windows host registered to the same cloud account. A macOS viewer can also enter a shareable device ID to request remote assistance from an opted-in macOS host on the same cloud platform, including hosts registered to another account. Remote assistance by ID requires the host's access code. macOS requires an unlocked console with screen recording and input permissions. Windows announces presence while hosting is enabled and uses either the signed-in user process or the Windows service. macOS forwards QUIC between its selected UDP path and a private loopback Network.framework listener. Windows hands the nominated socket to Quinn, and Android hands it to Kwik.
+A macOS, Windows, or Android viewer can connect from the device list to a macOS or Windows host registered to the same cloud account. macOS and Android viewers can also enter a shareable device ID to request remote assistance from an opted-in macOS host on the same cloud platform, including hosts registered to another account. Remote assistance by ID requires the host's access code. macOS requires an unlocked console with screen recording and input permissions. Windows announces presence while hosting is enabled and uses either the signed-in user process or the Windows service. macOS forwards QUIC between its selected UDP path and a private loopback Network.framework listener. Windows hands the nominated socket to Quinn, and Android hands it to Kwik.
 
 ## Signaling API
 

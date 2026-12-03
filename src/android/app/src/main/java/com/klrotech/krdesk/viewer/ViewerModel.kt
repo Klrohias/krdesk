@@ -1,23 +1,24 @@
 package com.klrotech.krdesk.viewer
 
-import android.content.Context
 import android.view.Surface
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.klrotech.krdesk.cloud.CloudConnection
-import com.klrotech.krdesk.cloud.CloudDevice
-import com.klrotech.krdesk.device.DeviceHistory
 import com.klrotech.krdesk.device.Endpoint
+import com.klrotech.krdesk.device.RemoteTarget
 import com.klrotech.krdesk.input.InputMode
 import com.klrotech.krdesk.media.supportedCodecs
 import com.klrotech.krdesk.protocol.RemotePointer
+import com.klrotech.krdesk.protocol.protobuf.Result
+import com.klrotech.krdesk.session.AdmissionRejected
 import com.klrotech.krdesk.session.Quality
 import com.klrotech.krdesk.session.Session
+import com.klrotech.krdesk.transport.SessionConnector
 import com.klrotech.krdesk.transport.directQuicSession
 import com.klrotech.krdesk.transport.discover
 import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,191 +26,211 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-internal data class TrustPrompt(val endpoint: Endpoint, val fingerprint: String)
+internal class ViewerModel(
+    private val preferences: ViewerPreferences,
+    private val scope: CoroutineScope,
+    private val target: RemoteTarget,
+    private val cloud: CloudConnection?,
+    initialQuality: Quality,
+) {
+    private data class Connection(val connector: SessionConnector, val codeKey: String?, val fingerprint: String? = null)
+    private data class AccessCode(val value: String, val remember: Boolean = false, val saved: Boolean = false)
+    data class CodePrompt(val target: String, val error: String? = null)
 
-internal class ViewerModel(context: Context, private val scope: CoroutineScope) {
-    private val preferences = context.getSharedPreferences("viewer", Context.MODE_PRIVATE)
     private var task: Job? = null
     private var session: Session? = null
-    private var request: Request? = null
-    private var cloudRequest: Pair<CloudConnection, CloudDevice>? = null
+    private var connection: Connection? = null
+    private var accessCode: AccessCode? = null
+    private var surface: Surface? = null
     private var sequence = 0
-    private var revision = 0
-    private data class Request(val endpoint: Endpoint, val code: String, val quality: Quality, val fingerprint: String?)
 
-    var host by mutableStateOf(preferences.getString("host", "").orEmpty())
-    var port by mutableStateOf(preferences.getString("port", "47321").orEmpty())
-    var code by mutableStateOf("")
-    var quality by mutableStateOf(Quality())
-    var active by mutableStateOf(false)
+    var quality by mutableStateOf(initialQuality)
+    var finished by mutableStateOf(false)
         private set
-    var discovering by mutableStateOf(false)
+    var connected by mutableStateOf(false)
         private set
-    var error by mutableStateOf("")
+    var error by mutableStateOf<String?>(null)
         private set
-    var status by mutableStateOf("")
+    var status by mutableStateOf("正在准备连接…")
         private set
     var supportsTextInput by mutableStateOf(false)
         private set
     var dimensions by mutableStateOf<Pair<Int, Int>?>(null)
         private set
-    var pendingTrust by mutableStateOf<TrustPrompt?>(null)
+    var pendingTrust by mutableStateOf<String?>(null)
+        private set
+    var codePrompt by mutableStateOf<CodePrompt?>(null)
         private set
     var muted by mutableStateOf(false)
         private set
     var inputMode by mutableStateOf(
-        InputMode.entries.firstOrNull { it.name == preferences.getString("inputMode", null) } ?: InputMode.TOUCH,
+        InputMode.entries.firstOrNull { it.name == preferences.inputMode } ?: InputMode.TOUCH,
     )
         private set
     var hasAudioError by mutableStateOf(false)
         private set
-    var devices by mutableStateOf(DeviceHistory.read(preferences.all))
-        private set
-    private var trustRevision by mutableIntStateOf(0)
-    val remembered: Boolean
-        get() = trustRevision.let { endpoint()?.let { savedPin(it) } != null }
 
-    fun connect() {
-        if (active || discovering || pendingTrust != null) return
-        error = ""
-        val endpoint = endpoint() ?: return report("请输入有效的 IP 地址或主机名，以及 UDP 端口。")
-        if (code.toByteArray(Charsets.UTF_8).size !in 1..64) return report("请输入对方提供的有效验证码。")
-        if (supportedCodecs.isEmpty()) return report("此设备没有可用的 H.264 或 HEVC 解码器。")
-        val pin = savedPin(endpoint)
-        request = Request(endpoint, code, quality, pin)
-        code = ""
-        if (pin != null) {
-            openViewer()
-        } else {
-            discovering = true
-            val current = ++revision
-            task = scope.launch {
-                try {
-                    val pin = withContext(Dispatchers.IO) { discover(endpoint) }
-                    if (revision == current) pendingTrust = TrustPrompt(endpoint, pin)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    if (revision == current) {
-                        request = null
-                        report(connectionError(failure))
+    val label: String get() = when (target) {
+        is RemoteTarget.Direct -> target.endpoint.label
+        is RemoteTarget.DeviceId -> target.number
+        is RemoteTarget.AccountDevice -> "同账号设备"
+    }
+
+    fun start() {
+        if (supportedCodecs.isEmpty()) return finish("此设备没有可用的 H.264 或 HEVC 解码器。")
+        when (target) {
+            is RemoteTarget.Direct -> {
+                val endpoint = target.endpoint
+                val fingerprint = preferences.pin(endpoint)
+                if (fingerprint != null) {
+                    prepareDirect(endpoint, fingerprint)
+                } else {
+                    status = "正在读取设备指纹…"
+                    task = scope.launch {
+                        try {
+                            pendingTrust = withContext(Dispatchers.IO) { discover(endpoint) }
+                            status = "等待确认设备…"
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            finish(connectionError(failure))
+                        }
                     }
-                } finally {
-                    if (revision == current) discovering = false
                 }
+            }
+            is RemoteTarget.DeviceId -> {
+                val cloud = cloud ?: return finish("请先登录支持直连的云平台。")
+                prepare(Connection(cloud.connector(target), "assistance:" + cloud.endpoint + ":" + target.number))
+            }
+            is RemoteTarget.AccountDevice -> {
+                val cloud = cloud ?: return finish("请先登录支持直连的云平台。")
+                prepare(Connection(cloud.connector(target), codeKey = null))
             }
         }
     }
 
-    fun confirmTrust() {
-        val prompt = pendingTrust ?: return
-        request = request?.copy(fingerprint = prompt.fingerprint) ?: return
-        pendingTrust = null
-        openViewer()
-    }
-
-    fun forget() {
-        if (active || discovering || pendingTrust != null) return
-        endpoint()?.let { preferences.edit().remove(it.key).apply() }
-        trustRevision++
-        error = ""
-    }
-
-    fun selectDevice(device: Endpoint) {
-        if (active || discovering || pendingTrust != null) return
-        host = device.host
-        port = device.port.toString()
-        code = ""
-        error = ""
-    }
-
-    fun deleteDevice(device: Endpoint) {
-        val savedEndpoint = Endpoint.parse(preferences.getString("host", "").orEmpty(),
-            preferences.getString("port", "").orEmpty())
-        val edit = preferences.edit().remove(DeviceHistory.key(device)).remove(device.key)
-        if (savedEndpoint?.key == device.key) edit.remove("host").remove("port")
-        edit.apply()
-        devices = DeviceHistory.read(preferences.all)
-        trustRevision++
-    }
-
-    fun connectCloud(connection: CloudConnection, device: CloudDevice) {
-        if (active || discovering || pendingTrust != null) return
-        error = ""
-        if (supportedCodecs.isEmpty()) return report("此设备没有可用的 H.264 或 HEVC 解码器。")
-        cloudRequest = connection to device
-        status = "正在建立 P2P 连接…"
-        active = true
-    }
-
     fun updateCloud(connection: CloudConnection?) {
-        if (cloudRequest?.first?.let { it != connection } == true) disconnect()
+        if (target !is RemoteTarget.Direct && cloud != connection) disconnect()
+    }
+
+    fun confirmTrust() {
+        val fingerprint = pendingTrust ?: return
+        val direct = target as? RemoteTarget.Direct ?: return
+        pendingTrust = null
+        prepareDirect(direct.endpoint, fingerprint)
+    }
+
+    private fun prepareDirect(endpoint: Endpoint, fingerprint: String) {
+        prepare(Connection(directQuicSession(endpoint, fingerprint), ViewerPreferences.codeKey(endpoint, fingerprint), fingerprint))
+    }
+
+    private fun prepare(connection: Connection) {
+        this.connection = connection
+        val key = connection.codeKey
+        if (key == null) {
+            begin(AccessCode(""))
+            return
+        }
+        task = scope.launch {
+            val saved = withContext(Dispatchers.IO) { runCatching { preferences.codes.read(key) }.getOrNull() }
+            if (saved == null) askForCode() else begin(AccessCode(saved, saved = true))
+        }
+    }
+
+    private fun askForCode(error: String? = null) {
+        status = "等待输入访问验证码…"
+        codePrompt = CodePrompt(label, error)
+    }
+
+    fun submitCode(code: String, remember: Boolean) {
+        if (codePrompt == null || code.toByteArray(Charsets.UTF_8).size !in 1..64) return
+        codePrompt = null
+        begin(AccessCode(code, remember))
+    }
+
+    private fun begin(code: AccessCode) {
+        accessCode = code
+        status = if (target is RemoteTarget.Direct) "正在连接远程设备…" else "正在建立 P2P 连接…"
+        startSession()
     }
 
     fun attach(surface: Surface) {
-        if (!active || session != null) return
-        val requested = request
-        val cloud = cloudRequest
-        val pin = requested?.fingerprint
-        val connector = if (cloud != null) cloud.first.connector(cloud.second.id)
-            else if (requested != null && pin != null) directQuicSession(requested.endpoint, pin)
-            else return
-        val current = ++revision
-        val remote = Session(connector, requested?.code.orEmpty(), requested?.quality ?: quality, surface,
+        this.surface = surface
+        startSession()
+    }
+
+    fun detach(surface: Surface) {
+        if (this.surface !== surface) return
+        this.surface = null
+        disconnect()
+    }
+
+    private fun startSession() {
+        val surface = surface ?: return
+        val connection = connection ?: return
+        val code = accessCode ?: return
+        if (finished || session != null) return
+        accessCode = null
+        val direct = target as? RemoteTarget.Direct
+        val remote = Session(connection.connector, code.value, quality, surface,
             verified = {
                 scope.launch {
-                    if (revision == current && requested != null && pin != null) {
-                        preferences.edit().putString(requested.endpoint.key, pin)
-                            .putString("host", requested.endpoint.host).putString("port", requested.endpoint.port.toString()).apply()
-                        trustRevision++
-                    }
+                    val pin = connection.fingerprint
+                    if (!finished && direct != null && pin != null) preferences.verified(direct.endpoint, pin)
                 }
             },
             connected = { textInput ->
                 scope.launch {
-                    if (revision == current) {
+                    if (!finished) {
+                        connected = true
                         supportsTextInput = textInput
-                        if (requested != null) {
-                            preferences.edit().putLong(DeviceHistory.key(requested.endpoint), System.currentTimeMillis()).apply()
-                            devices = DeviceHistory.read(preferences.all)
+                        if (direct != null) preferences.record(direct.endpoint)
+                        if (code.remember && connection.codeKey != null) {
+                            withContext(Dispatchers.IO) { runCatching { preferences.codes.save(connection.codeKey, code.value) } }
                         }
                     }
                 }
             },
-            status = { value -> scope.launch { if (revision == current) status = value } },
-            resolution = { width, height -> scope.launch { if (revision == current) dimensions = width to height } },
-            audioError = { scope.launch { if (revision == current) hasAudioError = true } },
+            status = { value -> scope.launch { if (!finished) status = value } },
+            resolution = { width, height -> scope.launch { if (!finished) dimensions = width to height } },
+            audioError = { scope.launch { if (!finished) hasAudioError = true } },
         )
         remote.muted = muted
         session = remote
         task = scope.launch {
             try {
                 withContext(Dispatchers.IO) { remote.run() }
-                if (revision == current) report("远程会话已结束。")
+                finish()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                if (revision == current) report(connectionError(failure))
-            } finally {
-                if (revision == current) disconnect()
+                if (failure is AdmissionRejected && failure.result == Result.RESULT_INVALID_CODE && connection.codeKey != null) {
+                    session = null
+                    if (code.saved) withContext(Dispatchers.IO) { runCatching { preferences.codes.remove(connection.codeKey) } }
+                    askForCode(failure.message)
+                } else {
+                    finish(connectionError(failure))
+                }
             }
         }
     }
 
-    fun disconnect() {
-        revision++
+    fun disconnect() = finish()
+
+    private fun finish(message: String? = null) {
+        if (finished) return
+        finished = true
+        error = message
         task?.cancel()
         task = null
-        session?.let { remote -> scope.launch(Dispatchers.IO) { remote.stop() } }
         session = null
-        request = null
-        cloudRequest = null
+        connection = null
         pendingTrust = null
-        discovering = false
-        active = false
+        codePrompt = null
+        accessCode = null
+        connected = false
         dimensions = null
         supportsTextInput = false
-        hasAudioError = false
     }
 
     fun applyQuality() { session?.changeQuality(quality) }
@@ -218,7 +239,7 @@ internal class ViewerModel(context: Context, private val scope: CoroutineScope) 
         if (inputMode == mode) return
         releaseInput()
         inputMode = mode
-        preferences.edit().putString("inputMode", mode.name).apply()
+        preferences.inputMode = mode.name
     }
 
     fun point(x: Float, y: Float): RemotePointer =
@@ -241,20 +262,11 @@ internal class ViewerModel(context: Context, private val scope: CoroutineScope) 
     fun scroll(point: RemotePointer, dx: Int, dy: Int) { session?.scroll(point, dx, dy) }
     fun releaseInput() { session?.releaseInput() }
 
-    private fun openViewer() {
-        status = "正在验证设备…"
-        active = true
-    }
-
-    private fun endpoint(): Endpoint? = Endpoint.parse(host, port)
-
-    private fun savedPin(endpoint: Endpoint): String? = preferences.getString(endpoint.key, null)
-    private fun report(message: String) { error = message }
     private fun connectionError(failure: Throwable): String {
         val cause = generateSequence(failure) { it.cause }.last()
         return when (cause) {
-            is SocketTimeoutException -> "连接超时，请检查地址和远程端的 UDP 端口。"
-            is java.net.UnknownHostException -> "无法解析远程地址。"
+            is SocketTimeoutException -> "连接超时，请检查网络和远程设备的接入设置。"
+            is UnknownHostException -> "无法解析远程地址。"
             is java.io.EOFException -> "远程端已关闭连接。"
             else -> failure.localizedMessage ?: "连接失败。"
         }

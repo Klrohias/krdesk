@@ -95,4 +95,4 @@ Missing, expired, or revoked tokens receive `401 unauthorized` with the `WWW-Aut
 
 ## Same-account remote connections
 
-macOS, Windows, and Android can use the device list to initiate a same-account connection to a macOS or Windows host. macOS also supports remote assistance by entering a shareable device ID and the host's access code. Both devices must be signed in to the same cloud platform. The host authenticates a one-time connection invitation before accepting desktop input or sending media. See the [P2P protocol](p2p.md) and the [connection architecture](connection-architecture.md).
+macOS, Windows, and Android can use the device list to initiate a same-account connection to a macOS or Windows host. macOS and Android also support remote assistance by entering a shareable device ID and the host's access code. Both devices must be signed in to the same cloud platform. The host authenticates a one-time connection invitation before accepting desktop input or sending media. See the [P2P protocol](p2p.md) and the [connection architecture](connection-architecture.md).

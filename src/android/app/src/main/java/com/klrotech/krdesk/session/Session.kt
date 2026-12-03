@@ -31,6 +31,15 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+internal class AdmissionRejected(val result: Result) : Exception(when (result) {
+    Result.RESULT_INVALID_CODE -> "验证码不正确。"
+    Result.RESULT_THROTTLED -> "尝试次数过多，请稍后重试。"
+    Result.RESULT_BUSY -> "远程设备已有连接。"
+    Result.RESULT_UNAVAILABLE -> "远程桌面不可用。"
+    Result.RESULT_UNSUPPORTED -> "两台设备未找到共同的视频编码。"
+    else -> "远程设备拒绝了连接。"
+})
+
 internal class Session(
     private val connector: SessionConnector,
     private val code: String,
@@ -139,13 +148,14 @@ internal class Session(
                             video.fec = "xor8" in welcome.featuresList
                             textInput = "text-input" in welcome.featuresList
                             welcomed = true
-                            val authentication = link.cloudAuthentication ?: Authentication.newBuilder().setCode(code).build()
+                            val authentication = (link.cloudAuthentication?.toBuilder() ?: Authentication.newBuilder())
+                                .setCode(code).build()
                             control.send(sequenceOf(Control(CONTROL_TYPE_AUTHENTICATE, authentication)))
                         }
                         CONTROL_TYPE_AUTH_RESULT -> {
                             check(!authenticated)
                             val reply = message.reply()
-                            check(reply.result == Result.RESULT_ACCEPTED) { resultText(reply.result) }
+                            if (reply.result != Result.RESULT_ACCEPTED) throw AdmissionRejected(reply.result)
                             check(welcomed && reply.hasSettings())
                             link.enableMedia()
                             authenticated = true
@@ -212,14 +222,6 @@ internal class Session(
         }
     }
 
-    private fun resultText(result: Result) = when (result) {
-        Result.RESULT_INVALID_CODE -> "验证码不正确。"
-        Result.RESULT_THROTTLED -> "尝试次数过多，请稍后重试。"
-        Result.RESULT_BUSY -> "远程设备已有连接。"
-        Result.RESULT_UNAVAILABLE -> "远程桌面不可用。"
-        Result.RESULT_UNSUPPORTED -> "两台设备未找到共同的视频编码。"
-        else -> "远程设备拒绝了连接。"
-    }
 }
 
 private fun Quality.protobuf(): Settings = Settings.newBuilder().setBitrate(bitrate).setFps(fps).build()

@@ -1,5 +1,6 @@
 package com.klrotech.krdesk.cloud
 
+import com.klrotech.krdesk.device.RemoteTarget
 import java.net.HttpURLConnection
 import java.net.URI
 import java.time.Instant
@@ -24,7 +25,17 @@ internal data class CloudSession(val token: String, val username: String, val ex
     }
 }
 
-internal data class CloudDevice(val id: UUID, val installation: UUID, val name: String, val platform: String, val online: Boolean)
+internal data class CloudDevice(
+    val id: UUID,
+    val installation: UUID,
+    val name: String,
+    val platform: String,
+    val publicId: RemoteTarget.DeviceId?,
+    val online: Boolean,
+    val allowsAccountAccess: Boolean,
+) {
+    val supportsHosting get() = platform == "macos" || platform == "windows"
+}
 
 internal class CloudApi(private val base: URI) {
     class Failure(val status: Int, code: String?) : Exception(when (code) {
@@ -35,6 +46,7 @@ internal class CloudApi(private val base: URI) {
         "invalid_device_name" -> "设备名称须包含 1 至 80 个字符。"
         "p2p_busy" -> "远程设备已有正在建立的连接。"
         "host_unavailable" -> "远程设备当前无法接入。"
+        "invalid_target" -> "不能连接本机。"
         else -> "云平台请求失败（HTTP $status）。"
     })
 
@@ -93,10 +105,18 @@ internal class CloudApi(private val base: URI) {
         return parseDevice(JSONObject(request("devices/$id/name", "PUT", token, body)))
     }
 
-    private fun parseDevice(device: JSONObject) = CloudDevice(
-        UUID.fromString(device.getString("id")), UUID.fromString(device.getString("installation_id")),
-        device.getString("name"), device.getString("platform"), device.optBoolean("p2p_available"),
-    )
+    suspend fun delete(id: UUID, token: String) {
+        request("devices/$id", "DELETE", token)
+    }
+
+    private fun parseDevice(device: JSONObject): CloudDevice {
+        val accountAccess = device.optBoolean("p2p_available")
+        return CloudDevice(
+            UUID.fromString(device.getString("id")), UUID.fromString(device.getString("installation_id")),
+            device.getString("name"), device.getString("platform"), RemoteTarget.DeviceId.parse(device.optString("public_id")),
+            device.optBoolean("p2p_online", accountAccess), accountAccess,
+        )
+    }
 
     suspend fun request(
         path: String,

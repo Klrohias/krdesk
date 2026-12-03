@@ -1,6 +1,7 @@
 package com.klrotech.krdesk.cloud
 
 import com.klrotech.krdesk.device.Endpoint
+import com.klrotech.krdesk.device.RemoteTarget
 import com.klrotech.krdesk.protocol.protobuf.Authentication
 import com.klrotech.krdesk.transport.P2PUdp
 import com.klrotech.krdesk.transport.SessionConnector
@@ -23,7 +24,13 @@ internal data class CloudConnection(val endpoint: URI, val token: String, val in
 
     val available: Boolean get() = endpoint.scheme == "https" || loopback
 
-    fun connector(target: UUID): SessionConnector = SessionConnector {
+    fun connector(target: RemoteTarget.AccountDevice): SessionConnector =
+        connector("target_id", target.id.toString(), requiresCode = false)
+
+    fun connector(target: RemoteTarget.DeviceId): SessionConnector =
+        connector("target_public_id", target.number, requiresCode = true)
+
+    private fun connector(targetField: String, target: String, requiresCode: Boolean): SessionConnector = SessionConnector {
         val api = CloudApi(endpoint)
         val udp = P2PUdp(loopback)
         var invitation: UUID? = null
@@ -35,8 +42,12 @@ internal data class CloudConnection(val endpoint: URI, val token: String, val in
             val secret = P2PUdp.password()
             val candidates = JSONArray(local.map { JSONObject().put("host", it.address.hostAddress).put("port", it.port) })
             val offer = JSONObject().put("password", secret).put("candidates", candidates)
-            val body = JSONObject().put("target_id", target.toString()).put("offer", offer)
-            invitation = UUID.fromString(JSONObject(api.request("p2p/connections", "POST", token, body)).getString("id"))
+            val body = JSONObject().put(targetField, target).put("offer", offer)
+            val invitationInfo = JSONObject(api.request("p2p/connections", "POST", token, body))
+            invitation = UUID.fromString(invitationInfo.getString("id"))
+            if (invitationInfo.optBoolean("requires_code") != requiresCode) {
+                throw IOException("云平台返回了不匹配的验证方式。")
+            }
             val answer = awaitAnswer(api, invitation)
             val digest = Base64.getUrlDecoder().decode(answer.getString("pin"))
             if (digest.size != 32) throw IOException("云平台返回的远程设备身份无效。")

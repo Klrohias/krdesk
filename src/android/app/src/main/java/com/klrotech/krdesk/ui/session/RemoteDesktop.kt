@@ -96,7 +96,8 @@ internal fun RemoteDesktop(model: ViewerModel) {
         else if (keyboard == KeyboardMode.IME && imeWasVisible) setKeyboardMode(null)
     }
     BackHandler {
-        if (keyboard != null) setKeyboardMode(null) else drawerOpen = !drawerOpen
+        if (!model.connected) model.disconnect()
+        else if (keyboard != null) setKeyboardMode(null) else drawerOpen = !drawerOpen
     }
 
     Column(Modifier.fillMaxSize().background(Color.Black)) {
@@ -131,7 +132,7 @@ internal fun RemoteDesktop(model: ViewerModel) {
                             override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
 
                             override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
-                                model.disconnect()
+                                surface?.let(model::detach)
                                 surface?.release()
                                 surface = null
                                 return true
@@ -180,7 +181,7 @@ internal fun RemoteDesktop(model: ViewerModel) {
             if (dimensions == null) {
                 Text(model.status, color = Color.White, modifier = Modifier.safeDrawingPadding().padding(16.dp))
             }
-            DesktopMenus(
+            if (model.connected) DesktopMenus(
                 drawerOpen, onRight, verticalPosition, editingQuality || keyboard != null, model,
                 place = { right, height -> onRight = right; verticalPosition = height },
                 toggle = { drawerOpen = it },
