@@ -6,6 +6,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.klrotech.krdesk.cloud.CloudConnection
+import com.klrotech.krdesk.cloud.CloudDevice
 import com.klrotech.krdesk.device.DeviceHistory
 import com.klrotech.krdesk.device.Endpoint
 import com.klrotech.krdesk.input.InputMode
@@ -30,6 +32,7 @@ internal class ViewerModel(context: Context, private val scope: CoroutineScope) 
     private var task: Job? = null
     private var session: Session? = null
     private var request: Request? = null
+    private var cloudRequest: Pair<CloudConnection, CloudDevice>? = null
     private var sequence = 0
     private var revision = 0
     private data class Request(val endpoint: Endpoint, val code: String, val quality: Quality, val fingerprint: String?)
@@ -130,15 +133,32 @@ internal class ViewerModel(context: Context, private val scope: CoroutineScope) 
         trustRevision++
     }
 
+    fun connectCloud(connection: CloudConnection, device: CloudDevice) {
+        if (active || discovering || pendingTrust != null) return
+        error = ""
+        if (supportedCodecs.isEmpty()) return report("此设备没有可用的 H.264 或 HEVC 解码器。")
+        cloudRequest = connection to device
+        status = "正在建立 P2P 连接…"
+        active = true
+    }
+
+    fun updateCloud(connection: CloudConnection?) {
+        if (cloudRequest?.first?.let { it != connection } == true) disconnect()
+    }
+
     fun attach(surface: Surface) {
-        val requested = request ?: return
-        val pin = requested.fingerprint ?: return
         if (!active || session != null) return
+        val requested = request
+        val cloud = cloudRequest
+        val pin = requested?.fingerprint
+        val connector = if (cloud != null) cloud.first.connector(cloud.second.id)
+            else if (requested != null && pin != null) directQuicSession(requested.endpoint, pin)
+            else return
         val current = ++revision
-        val remote = Session(directQuicSession(requested.endpoint, pin), requested.code, requested.quality, surface,
+        val remote = Session(connector, requested?.code.orEmpty(), requested?.quality ?: quality, surface,
             verified = {
                 scope.launch {
-                    if (revision == current) {
+                    if (revision == current && requested != null && pin != null) {
                         preferences.edit().putString(requested.endpoint.key, pin)
                             .putString("host", requested.endpoint.host).putString("port", requested.endpoint.port.toString()).apply()
                         trustRevision++
@@ -149,8 +169,10 @@ internal class ViewerModel(context: Context, private val scope: CoroutineScope) 
                 scope.launch {
                     if (revision == current) {
                         supportsTextInput = textInput
-                        preferences.edit().putLong(DeviceHistory.key(requested.endpoint), System.currentTimeMillis()).apply()
-                        devices = DeviceHistory.read(preferences.all)
+                        if (requested != null) {
+                            preferences.edit().putLong(DeviceHistory.key(requested.endpoint), System.currentTimeMillis()).apply()
+                            devices = DeviceHistory.read(preferences.all)
+                        }
                     }
                 }
             },
@@ -181,6 +203,7 @@ internal class ViewerModel(context: Context, private val scope: CoroutineScope) 
         session?.let { remote -> scope.launch(Dispatchers.IO) { remote.stop() } }
         session = null
         request = null
+        cloudRequest = null
         pendingTrust = null
         discovering = false
         active = false

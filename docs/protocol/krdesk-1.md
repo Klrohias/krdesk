@@ -10,6 +10,8 @@ The host certificate uses ECDSA P-256. Before sending an access code, the viewer
 
 The control state advances through `hello → welcome → authenticate → authResult`. A host may return a rejection in place of `welcome`. Open a new connection after a rejection. Media and input are valid only after `authResult` with result `accepted`. A host can signal desktop unavailability through `status` before closing. A viewer can send `ping` after authentication and the host replies with the same sequence in `pong`. Both ends close an idle connection after approximately ten seconds without incoming traffic. Release pressed keys and pointer buttons when the viewer sends `releaseAll`, the connection closes or the desktop becomes unavailable.
 
+The [same-account cloud path](p2p.md) supplies an invitation ID and proof in `Authentication` after checking the host's cloud-advertised public key. The cloud host accepts these fields on the connection for that invitation. Direct connections use the `code` field.
+
 The macOS host admits one viewer, reserves the session and rotates its temporary code in the same serialized operation, and allows one code attempt per connection. Code comparison is over the exact UTF-8 bytes. The temporary code is an eight-character ASCII decimal string, including leading zeros. Fixed codes contain 8–64 UTF-8 bytes, excluding control characters. In either-code mode both credentials independently grant access. Five failures per source or 30 total in a rolling minute throttle further attempts.
 
 ## Control records

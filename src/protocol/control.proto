@@ -68,6 +68,8 @@ message Welcome {
 
 message Authentication {
   string code = 1;
+  string cloud_session = 2; // Invitation ID on a cloud connection.
+  string cloud_proof = 3;   // Authentication proof for this invitation.
 }
 
 message Reply {

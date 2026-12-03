@@ -34,6 +34,7 @@ final class QUICLink: SessionConnection, @unchecked Sendable {
     var pointer: ((Wire.Pointer, UInt64) -> Void)?
     var recovery: ((Wire.VideoFrame) -> Void)?
     var closed: ((Error?) -> Void)?
+    var transportCleanup: (@Sendable () -> Void)?
 
     var admissionSource: String {
         guard let stream = controlStream,
@@ -49,10 +50,11 @@ final class QUICLink: SessionConnection, @unchecked Sendable {
         pinCheck = nil
     }
 
-    init(host: String, port: UInt16, pin: DevicePin) throws {
+    init(host: String, port: UInt16, pin: DevicePin, maximumUDPPayload: Int? = nil) throws {
         role = .viewer
         let endpoint = try quicEndpoint(host: host, port: port)
         let options = quicOptions()
+        if let maximumUDPPayload { options.maxUDPPayloadSize = maximumUDPPayload }
         options.isDatagram = true
         let verification = PinCheck()
         pinCheck = verification
@@ -324,6 +326,8 @@ final class QUICLink: SessionConnection, @unchecked Sendable {
     private func end(_ error: Error?) {
         guard phase != .closed else { return }
         phase = .closed
+        transportCleanup?()
+        transportCleanup = nil
         admissionDeadline?.cancel()
         admissionDeadline = nil
         drainDeadline?.cancel()

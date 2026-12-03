@@ -14,6 +14,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import com.klrotech.krdesk.device.Endpoint
 import com.klrotech.krdesk.cloud.CloudDevice
 import com.klrotech.krdesk.cloud.CloudModel
@@ -36,7 +38,14 @@ internal fun DeviceList(model: ViewerModel, cloud: CloudModel, icon: ImageVector
     var pendingDelete by remember { mutableStateOf<Endpoint?>(null) }
     var pendingRename by remember(cloud.session) { mutableStateOf<CloudDevice?>(null) }
     val colors = MiuixTheme.colorScheme
-    LaunchedEffect(Unit) { cloud.refresh() }
+    LaunchedEffect(cloud.available, cloud.session?.token) {
+        if (cloud.available && cloud.session != null) {
+            while (isActive) {
+                cloud.refresh()
+                delay(10_000)
+            }
+        }
+    }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         LazyColumn(
             Modifier.widthIn(max = 620.dp).fillMaxSize(),
@@ -44,6 +53,7 @@ internal fun DeviceList(model: ViewerModel, cloud: CloudModel, icon: ImageVector
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item { HomeHeading("设备列表") }
+            if (model.error.isNotEmpty()) item { Text(model.error, color = colors.error) }
             if (cloud.available && cloud.session != null) {
                 item {
                     Card(Modifier.fillMaxWidth()) {
@@ -56,6 +66,7 @@ internal fun DeviceList(model: ViewerModel, cloud: CloudModel, icon: ImageVector
                                 Button(onClick = cloud::refresh, enabled = !cloud.loading) { Text("刷新") }
                             }
                             if (cloud.loading) Text("正在读取设备…", color = colors.onSurfaceSecondary)
+                            if (cloud.connection == null) Text("云直连需要 HTTPS，或使用本机回环地址联调。", color = colors.onSurfaceSecondary)
                             cloud.error?.let { Text(it, color = colors.error) }
                             if (cloud.devices.isEmpty() && !cloud.loading && cloud.error == null) {
                                 Text("该账号下暂无已注册设备。", color = colors.onSurfaceSecondary)
@@ -70,10 +81,20 @@ internal fun DeviceList(model: ViewerModel, cloud: CloudModel, icon: ImageVector
                             DeviceIcon(icon)
                             Column(Modifier.weight(1f)) {
                                 Text(device.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                val details = if (device.id == cloud.localDevice?.id) "${device.platform} · 本机" else device.platform
+                                val details = when {
+                                    device.id == cloud.localDevice?.id -> "${device.platform} · 本机"
+                                    device.online -> "${device.platform} · 可连接"
+                                    else -> device.platform
+                                }
                                 Text(details, color = colors.onSurfaceSecondary)
                             }
-                            Button(onClick = { pendingRename = device }, enabled = !cloud.loading) { Text("重命名") }
+                            Column(horizontalAlignment = Alignment.End) {
+                                val connection = cloud.connection
+                                if (device.online && device.platform == "macos" && device.id != cloud.localDevice?.id && connection != null) {
+                                    Button(onClick = { model.connectCloud(connection, device) }) { Text("连接") }
+                                }
+                                Button(onClick = { pendingRename = device }, enabled = !cloud.loading) { Text("重命名") }
+                            }
                         }
                     }
                 }

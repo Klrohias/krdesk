@@ -1,6 +1,6 @@
 # Session connections
 
-The application session uses the same channels whether a peer is reached at an IP address or through a future device directory. The current connector dials the address and UDP port over QUIC. The direct host uses a QUIC listener to supply incoming connections to the host session. A future rendezvous provider can supply a connection to that same session entry point.
+The application session uses the same channels whether a peer is reached at an IP address or through the cloud device directory. Direct connections dial an address and UDP port over QUIC. The cloud connection provider supplies the existing session entry point with a QUIC connection over a nominated UDP path.
 
 | Layer | Responsibility |
 |---|---|
@@ -36,10 +36,6 @@ Windows uses Quinn for QUIC streams and DATAGRAM and rustls to verify proof of p
 
 Future reliable features need a negotiated stream type and a bounded stream router at the association layer. Use a dedicated reliable stream per terminal session, transfer or forwarded connection. Give each type its own authorization, flow control, cancellation and concurrency limits. Validate the channel type and authorization before delivering any content to a feature. Reserve the existing control stream for admission, negotiation and small coordination messages. A future stream router can claim a negotiated stream at the current inbound classification point before assigning it to a channel owner.
 
-## Future device-ID routing
+## Cloud device routing
 
-1. The host registers its device ID and public identity over an outbound signaling connection. The viewer resolves the device ID through that service. A device ID is a lookup key. The connection provider still verifies the peer key before the application sends an access code.
-2. Signaling coordinates candidate exchange and the peers select a direct or relayed path. The provider owns any UDP socket and QUIC role needed for that attempt. This mode can accept a session from the provider without running the direct mode's public UDP listener. The application viewer and host roles determine who opens the control stream and who may send media.
-3. The provider hands the ready connection to the existing session. The host continues to enforce its access-code policy. Supply a source key that is stable across retries for per-source throttling. An unverified, caller-supplied device ID or a new route identifier per attempt is unsuitable for that purpose.
-
-Signaling, NAT traversal, relay operation, and discovery trust for device IDs require their own implementation. In particular, the QUIC backend used for P2P must support the socket ownership and path setup the chosen traversal mechanism needs.
+The [P2P protocol](p2p.md) describes online leases, invitations, UDP nomination, and the invitation proof used for same-account admission. macOS forwards the nominated path to its private loopback QUIC listener. Android's Kwik connection uses the nominated UDP socket directly. A host can enable cloud access independently of its direct IP listener.

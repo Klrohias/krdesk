@@ -7,6 +7,8 @@ import com.klrotech.krdesk.protocol.Control
 import com.klrotech.krdesk.protocol.DatagramKind
 import com.klrotech.krdesk.protocol.Frame
 import com.klrotech.krdesk.protocol.RemotePointer
+import com.klrotech.krdesk.protocol.protobuf.Authentication
+import java.net.DatagramSocket
 import java.io.DataInputStream
 import java.io.IOException
 import java.util.concurrent.ArrayBlockingQueue
@@ -27,9 +29,18 @@ import tech.kwik.core.QuicClientConnection
 import tech.kwik.core.QuicStream
 
 internal fun directQuicSession(endpoint: Endpoint, fingerprint: String) = SessionConnector {
+    openQuicSession(endpoint, fingerprint)
+}
+
+internal suspend fun openQuicSession(
+    endpoint: Endpoint,
+    fingerprint: String,
+    socket: DatagramSocket? = null,
+    authentication: Authentication? = null,
+): SessionConnection {
     val check = FingerprintCheck(fingerprint)
-    val link = quic(endpoint, check)
-    val connection = QuicSessionConnection(link)
+    val link = quic(endpoint, check, socket)
+    val connection = QuicSessionConnection(link, authentication)
     try {
         connection.registerCallbacks()
         runInterruptible { link.connect() }
@@ -37,7 +48,7 @@ internal fun directQuicSession(endpoint: Endpoint, fingerprint: String) = Sessio
             "无法验证设备或远程端不支持 QUIC DATAGRAM。"
         }
         connection.openControl()
-        connection
+        return connection
     } catch (failure: Throwable) {
         connection.close()
         if (failure is IOException && check.seen != null && check.seen != fingerprint) {
@@ -47,7 +58,10 @@ internal fun directQuicSession(endpoint: Endpoint, fingerprint: String) = Sessio
     }
 }
 
-private class QuicSessionConnection(private val link: QuicClientConnection) : SessionConnection {
+private class QuicSessionConnection(
+    private val link: QuicClientConnection,
+    override val cloudAuthentication: Authentication?,
+) : SessionConnection {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val datagramExecutor = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, ArrayBlockingQueue(256),
         Executors.defaultThreadFactory(), ThreadPoolExecutor.DiscardOldestPolicy())

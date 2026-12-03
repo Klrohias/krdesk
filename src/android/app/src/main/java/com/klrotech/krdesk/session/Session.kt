@@ -139,7 +139,8 @@ internal class Session(
                             video.fec = "xor8" in welcome.featuresList
                             textInput = "text-input" in welcome.featuresList
                             welcomed = true
-                            control.send(sequenceOf(Control(CONTROL_TYPE_AUTHENTICATE, Authentication.newBuilder().setCode(code).build())))
+                            val authentication = link.cloudAuthentication ?: Authentication.newBuilder().setCode(code).build()
+                            control.send(sequenceOf(Control(CONTROL_TYPE_AUTHENTICATE, authentication)))
                         }
                         CONTROL_TYPE_AUTH_RESULT -> {
                             check(!authenticated)

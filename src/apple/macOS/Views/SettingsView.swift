@@ -6,6 +6,7 @@ struct SettingsView: View {
     @Bindable var host: HostController
     let client: ClientController
     let cloud: CloudModel
+    let cloudConnections: CloudConnections
     @State private var advanced = false
     @State private var fixedCodeDraft = ""
     @State private var savedFixedCode = false
@@ -22,7 +23,7 @@ struct SettingsView: View {
             .frame(maxWidth: 300)
 
             if advanced {
-                CloudSettingsView(cloud: cloud)
+                CloudSettingsView(cloud: cloud, connections: cloudConnections)
             } else {
                 remoteSettings
             }

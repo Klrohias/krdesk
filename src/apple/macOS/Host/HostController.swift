@@ -97,10 +97,10 @@ final class HostController {
         listener = nil
         permissionTimer?.invalidate()
         permissionTimer = nil
-        let open = Array(sessions.values)
+        let open = sessions.values.filter { !$0.isCloud }
         for session in open { session.terminate() }
         listening = false
-        updateInactiveStatus()
+        if !connected { updateInactiveStatus() }
         if persist { UserDefaults.standard.set(false, forKey: "hostEnabled") }
     }
 
@@ -200,6 +200,7 @@ final class HostController {
     }
 
     func admit(_ code: String, from source: String, for id: UUID) -> Wire.Result {
+        if let current, sessions[current]?.isCloud == true { return .busy }
         refreshPermissions()
         let fixed = fixed
         let result = gate.admit(code, source: source, nowSeconds: uptimeMicroseconds() / 1_000_000,
@@ -214,6 +215,16 @@ final class HostController {
         return result
     }
 
+    func admitCloud(for id: UUID) -> Wire.Result {
+        refreshPermissions()
+        guard current == nil else { return .busy }
+        guard desktop == .available, sessions[id]?.isCloud == true else { return .unavailable }
+        current = id
+        connected = true
+        status = "云平台远程会话已连接"
+        return .accepted
+    }
+
     func ended(_ id: UUID, error: Error? = nil) {
         sessions.removeValue(forKey: id)
         guard current == id else { return }
@@ -224,11 +235,17 @@ final class HostController {
         if listening { updateListeningStatus() } else { updateInactiveStatus() }
     }
 
-    func accept(_ link: any SessionConnection) {
+    func accept(_ link: any SessionConnection, cloud: CloudAdmission? = nil) {
         guard sessions.count < 8 else { link.stop(); return }
-        let session = HostSession(link: link, host: self)
+        let session = HostSession(link: link, host: self, cloud: cloud)
         sessions[session.id] = session
         session.start()
+    }
+
+    func stopCloud(unavailable: Bool = false) {
+        for session in sessions.values.filter(\.isCloud) {
+            if unavailable { session.desktopUnavailable() } else { session.terminate() }
+        }
     }
 
     private func changed(_ state: IncomingConnectionState, port: UInt16) {

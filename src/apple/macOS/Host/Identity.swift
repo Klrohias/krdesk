@@ -41,6 +41,11 @@ enum SecretStore {
         guard result == errSecSuccess else { throw IdentityError.keychain(result) }
     }
 
+    static func remove(_ account: String) throws {
+        let result = SecItemDelete(attributes(for: account) as CFDictionary)
+        guard result == errSecSuccess || result == errSecItemNotFound else { throw IdentityError.keychain(result) }
+    }
+
     private static func attributes(for account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,

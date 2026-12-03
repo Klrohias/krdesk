@@ -16,6 +16,12 @@ final class CloudModel {
 
     var available: Bool { enabled && endpoint != nil }
     var localDevice: CloudDevice? { devices.first { $0.installationId == installation } }
+    var signaling: CloudSignaling? {
+        guard available, let endpoint, let session, let expiration = session.expiration, expiration > .now else { return nil }
+        let signaling = CloudSignaling(endpoint: endpoint, token: session.accessToken, installation: installation)
+        return endpoint.scheme == "https" || signaling.loopback ? signaling : nil
+    }
+
     private var endpoint: URL? { CloudAPI.endpoint(address) }
 
     init() {

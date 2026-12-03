@@ -28,6 +28,7 @@ type account struct {
 type session struct {
 	TokenHash string    `gorm:"primaryKey"`
 	AccountID uint      `gorm:"not null;index"`
+	DeviceID  string    `json:"-"`
 	Account   account   `gorm:"constraint:OnDelete:CASCADE"`
 	ExpiresAt time.Time `gorm:"not null;index"`
 }

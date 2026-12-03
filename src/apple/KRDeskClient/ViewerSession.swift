@@ -6,7 +6,7 @@ final class ViewerSession: @unchecked Sendable {
     private static let videoStallTimeout: UInt64 = 1_500_000
 
     private let link: any SessionConnection
-    private var code: String?
+    private var authentication: Wire.Authentication?
     private let settings: Wire.Settings
     private let codecs: [Wire.Codec]
     private var stage = Stage.transport
@@ -44,9 +44,13 @@ final class ViewerSession: @unchecked Sendable {
 
     private enum Stage { case transport, welcome, authorization, active, closed }
 
-    init(link: any SessionConnection, code: String, settings: Wire.Settings) {
+    convenience init(link: any SessionConnection, code: String, settings: Wire.Settings) {
+        self.init(link: link, authentication: Wire.Authentication(code: code), settings: settings)
+    }
+
+    init(link: any SessionConnection, authentication: Wire.Authentication, settings: Wire.Settings) {
         self.link = link
-        self.code = code
+        self.authentication = authentication
         self.settings = settings
         codecs = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) ? [.h264, .hevc] : [.h264]
     }
@@ -82,13 +86,13 @@ final class ViewerSession: @unchecked Sendable {
                 switch (self.stage, message.type) {
                 case (.welcome, .welcome):
                     let welcome = try message.decode(Wire.Welcome.self)
-                    guard let code = self.code, self.codecs.contains(welcome.codec) else { throw ClientError.unexpectedMessage }
+                    guard let authentication = self.authentication, self.codecs.contains(welcome.codec) else { throw ClientError.unexpectedMessage }
                     self.codec = welcome.codec
                     self.fec = welcome.features.contains("xor8")
                     self.textInput = welcome.features.contains("text-input")
                     self.stage = .authorization
-                    self.code = nil
-                    self.link.send(.authenticate, Wire.Authentication(code: code))
+                    self.authentication = nil
+                    self.link.send(.authenticate, authentication)
                 case (.authorization, .authResult), (.welcome, .authResult):
                     let reply = try message.decode(Wire.Reply.self)
                     guard reply.result == .accepted else { throw ClientError.result(reply.result) }
@@ -346,6 +350,6 @@ final class ViewerSession: @unchecked Sendable {
         timer = nil
         player = nil
         decoder = nil
-        code = nil
+        authentication = nil
     }
 }

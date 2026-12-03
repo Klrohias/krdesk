@@ -4,14 +4,17 @@ import Security
 
 final class QUICListener: IncomingConnections {
     private let listener: NWListener
+    var port: UInt16? { listener.port?.rawValue }
 
     init(port: UInt16, identity: DeviceIdentity, bindHost: NWEndpoint.Host? = nil,
+         maximumUDPPayload: Int? = nil,
          accepted: @escaping @Sendable (any SessionConnection) -> Void,
          state: @escaping @Sendable (IncomingConnectionState) -> Void) throws {
         let options = quicOptions()
+        if let maximumUDPPayload { options.maxUDPPayloadSize = maximumUDPPayload }
         guard let tlsIdentity = sec_identity_create(identity.identity) else { throw QUICError.identity }
         sec_protocol_options_set_local_identity(options.securityProtocolOptions, tlsIdentity)
-        guard let port = NWEndpoint.Port(rawValue: port) else { throw QUICError.channel }
+        guard let port = port == 0 ? NWEndpoint.Port.any : NWEndpoint.Port(rawValue: port) else { throw QUICError.channel }
         let configuration = NWParameters(quic: options)
         if let bindHost {
             configuration.requiredLocalEndpoint = .hostPort(host: bindHost, port: port)

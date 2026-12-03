@@ -4,6 +4,7 @@ import com.klrotech.krdesk.device.Endpoint
 import com.klrotech.krdesk.protocol.ALPN
 import com.klrotech.krdesk.protocol.MAX_FRAME
 import java.io.IOException
+import java.net.DatagramSocket
 import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
@@ -34,7 +35,7 @@ internal class FingerprintCheck(private val expected: String?) : X509TrustManage
     }
 }
 
-internal fun quic(endpoint: Endpoint, check: FingerprintCheck): QuicClientConnection =
+internal fun quic(endpoint: Endpoint, check: FingerprintCheck, socket: DatagramSocket? = null): QuicClientConnection =
     QuicClientConnection.newBuilder()
         .host(endpoint.host).port(endpoint.port)
         .version(QuicConnection.QuicVersion.V1)
@@ -46,6 +47,7 @@ internal fun quic(endpoint: Endpoint, check: FingerprintCheck): QuicClientConnec
         .maxIdleTimeout(Duration.ofSeconds(10))
         .noServerHostnameVerification()
         .customTrustManager(check)
+        .apply { if (socket != null) socketFactory { socket } }
         .build()
 
 internal suspend fun discover(endpoint: Endpoint): String = runInterruptible {

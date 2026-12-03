@@ -18,6 +18,8 @@ struct CloudDevice: Decodable, Identifiable {
     let installationId: UUID
     let name: String
     let platform: String
+    private let p2pAvailable: Bool?
+    var canConnect: Bool { platform == "macos" && p2pAvailable == true }
 }
 
 struct CloudAPI {
@@ -112,7 +114,7 @@ struct CloudAPI {
         "devices/installations/\(installation.uuidString.lowercased())"
     }
 
-    private func decode<T: Decodable>(_ path: String, method: String = "GET", token: String? = nil,
+    func decode<T: Decodable>(_ path: String, method: String = "GET", token: String? = nil,
                                       body: Data? = nil) async throws -> T {
         let data = try await request(path, method: method, token: token, body: body)
         let decoder = JSONDecoder()
@@ -120,7 +122,7 @@ struct CloudAPI {
         return try decoder.decode(T.self, from: data)
     }
 
-    private func request(_ path: String, method: String, token: String?, body: Data? = nil) async throws -> Data {
+    func request(_ path: String, method: String, token: String?, body: Data? = nil) async throws -> Data {
         var request = URLRequest(url: base.appending(path: path), cachePolicy: .reloadIgnoringLocalCacheData)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")

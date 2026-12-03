@@ -4,6 +4,7 @@ struct MainView: View {
     let host: HostController
     let client: ClientController
     let cloud: CloudModel
+    let cloudConnections: CloudConnections
     @State private var destination: Destination? = .assistance
     @State private var focusConnectionCode = false
     @State private var showingAccount = false
@@ -58,13 +59,13 @@ struct MainView: View {
                             destination = .settings
                         }
                     case .devices:
-                        RecentDevicesView(client: client, cloud: cloud) { target in
+                        RecentDevicesView(client: client, cloud: cloud, cloudConnections: cloudConnections) { target in
                             guard client.prepareConnection(to: target) else { return }
                             focusConnectionCode = true
                             destination = .assistance
                         }
                     case .settings:
-                        SettingsView(host: host, client: client, cloud: cloud)
+                        SettingsView(host: host, client: client, cloud: cloud, cloudConnections: cloudConnections)
                     }
                 }
                 .frame(maxWidth: 980)
@@ -80,6 +81,13 @@ struct MainView: View {
         }
         .onChange(of: cloud.available) { _, available in
             if !available { showingAccount = false }
+        }
+        .task(id: destination) {
+            guard destination == .devices else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(10))
+                if !Task.isCancelled { cloud.refresh() }
+            }
         }
         .sheet(isPresented: $showingAccount) {
             CloudAccountView(cloud: cloud)

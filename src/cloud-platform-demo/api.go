@@ -15,7 +15,8 @@ import (
 )
 
 type server struct {
-	db *gorm.DB
+	db    *gorm.DB
+	peers *rendezvous
 }
 
 type apiError struct {
@@ -26,7 +27,7 @@ type apiError struct {
 
 func (err apiError) Error() string { return err.message }
 
-func newApp(db *gorm.DB) *fiber.App {
+func newApp(db *gorm.DB, stun ...string) *fiber.App {
 	s := server{db: db}
 	app := fiber.New(fiber.Config{
 		AppName:      "krdesk cloud platform demo",
@@ -45,6 +46,7 @@ func newApp(db *gorm.DB) *fiber.App {
 	mountWeb(app)
 
 	api := app.Group("/api/v1")
+	s.peers = mountP2P(api, s, append([]string{}, stun...))
 	credentialsLimit := limiter.New(limiter.Config{
 		Max:        12,
 		Expiration: time.Minute,

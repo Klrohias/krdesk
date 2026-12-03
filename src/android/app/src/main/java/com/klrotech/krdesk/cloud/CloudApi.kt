@@ -24,7 +24,7 @@ internal data class CloudSession(val token: String, val username: String, val ex
     }
 }
 
-internal data class CloudDevice(val id: UUID, val installation: UUID, val name: String, val platform: String)
+internal data class CloudDevice(val id: UUID, val installation: UUID, val name: String, val platform: String, val online: Boolean)
 
 internal class CloudApi(private val base: URI) {
     class Failure(val status: Int, code: String?) : Exception(when (code) {
@@ -33,6 +33,8 @@ internal class CloudApi(private val base: URI) {
         "unauthorized" -> "登录已失效，请重新登录。"
         "rate_limited" -> "操作过于频繁，请稍后重试。"
         "invalid_device_name" -> "设备名称须包含 1 至 80 个字符。"
+        "p2p_busy" -> "远程设备已有正在建立的连接。"
+        "host_unavailable" -> "远程设备当前无法接入。"
         else -> "云平台请求失败（HTTP $status）。"
     })
 
@@ -93,10 +95,10 @@ internal class CloudApi(private val base: URI) {
 
     private fun parseDevice(device: JSONObject) = CloudDevice(
         UUID.fromString(device.getString("id")), UUID.fromString(device.getString("installation_id")),
-        device.getString("name"), device.getString("platform"),
+        device.getString("name"), device.getString("platform"), device.optBoolean("p2p_available"),
     )
 
-    private suspend fun request(
+    suspend fun request(
         path: String,
         method: String = "GET",
         token: String? = null,

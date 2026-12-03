@@ -87,6 +87,7 @@ final class ClientController {
     }
 
     @ObservationIgnored private var session: ViewerSession?
+    private var cloudSession = false
     @ObservationIgnored private var epoch = UUID()
     @ObservationIgnored private var fingerprintProbe: (any DeviceIdentityProbe)?
     private let connectionProvider: any ViewerConnectionProvider
@@ -164,69 +165,87 @@ final class ClientController {
         let target = request.target
         do {
             let link = try connectionProvider.connect(host: target.host, port: target.port, pin: pin)
-            let id = UUID()
-            epoch = id
-            let viewer = ViewerSession(link: link, code: request.code, settings: request.settings)
-            session = viewer
-            connecting = true
-            status = "正在验证设备…"
-            viewer.start(verified: { [weak self] in
-                DispatchQueue.main.async {
-                    guard let self, self.epoch == id else { return }
-                    self.remember(pin, for: target)
-                }
-            }, accepted: { [weak self] actual, textInput in
-                DispatchQueue.main.async {
-                    guard let self, self.epoch == id else { return }
-                    self.active = actual
-                    self.supportsTextInput = textInput
-                    self.recordConnection(to: target)
-                    self.connecting = false
-                    self.status = "正在等待画面…"
-                }
-            }, configured: { [weak self] config in
-                DispatchQueue.main.async {
-                    guard let self, self.epoch == id else { return }
-                    self.layer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
-                    self.configuration = config
-                    self.status = "\(config.width) × \(config.height) · \(config.codec == .h264 ? "H.264" : "HEVC")"
-                }
-            }, render: { [weak self] pixel in
-                DispatchQueue.main.async {
-                    guard let self, self.epoch == id else { return }
-                    presentVideo(pixel.buffer, in: self.layer)
-                }
-            }, settings: { [weak self] result, actual in
-                DispatchQueue.main.async {
-                    guard let self, self.epoch == id else { return }
-                    self.changing = false
-                    self.active = actual
-                    if result != .accepted { self.error = ClientError.result(result).localizedDescription }
-                }
-            }, statistics: { [weak self] text in
-                DispatchQueue.main.async {
-                    guard let self, self.epoch == id else { return }
-                    self.stats = text
-                }
-            }, problem: { [weak self] error in
-                DispatchQueue.main.async {
-                    guard let self, self.epoch == id else { return }
-                    self.error = error.localizedDescription
-                }
-            }, closed: { [weak self] error in
-                DispatchQueue.main.async {
-                    guard let self, self.epoch == id else { return }
-                    self.reset()
-                    if let error { self.error = error.localizedDescription }
-                }
-            })
-            viewer.setMuted(muted)
+            installSession(link, authentication: Wire.Authentication(code: request.code), settings: request.settings,
+                           target: target, pin: pin)
             return true
         } catch {
             reset()
             self.error = error.localizedDescription
             return false
         }
+    }
+
+    func connectCloud(_ link: any SessionConnection, authentication: Wire.Authentication) -> Bool {
+        guard !connecting, session == nil, let settings = requested() else { link.stop(); return false }
+        error = ""
+        cloudSession = true
+        installSession(link, authentication: authentication, settings: settings, target: nil, pin: nil)
+        return true
+    }
+
+    func disconnectCloud() {
+        if cloudSession { disconnect() }
+    }
+
+    private func installSession(_ link: any SessionConnection, authentication: Wire.Authentication,
+                                settings: Wire.Settings, target: Target?, pin: DevicePin?) {
+        let id = UUID()
+        epoch = id
+        let viewer = ViewerSession(link: link, authentication: authentication, settings: settings)
+        session = viewer
+        connecting = true
+        status = "正在验证设备…"
+        viewer.start(verified: { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.epoch == id else { return }
+                if let target, let pin { self.remember(pin, for: target) }
+            }
+        }, accepted: { [weak self] actual, textInput in
+            DispatchQueue.main.async {
+                guard let self, self.epoch == id else { return }
+                self.active = actual
+                self.supportsTextInput = textInput
+                if let target { self.recordConnection(to: target) }
+                self.connecting = false
+                self.status = "正在等待画面…"
+            }
+        }, configured: { [weak self] config in
+            DispatchQueue.main.async {
+                guard let self, self.epoch == id else { return }
+                self.layer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+                self.configuration = config
+                self.status = "\(config.width) × \(config.height) · \(config.codec == .h264 ? "H.264" : "HEVC")"
+            }
+        }, render: { [weak self] pixel in
+            DispatchQueue.main.async {
+                guard let self, self.epoch == id else { return }
+                presentVideo(pixel.buffer, in: self.layer)
+            }
+        }, settings: { [weak self] result, actual in
+            DispatchQueue.main.async {
+                guard let self, self.epoch == id else { return }
+                self.changing = false
+                self.active = actual
+                if result != .accepted { self.error = ClientError.result(result).localizedDescription }
+            }
+        }, statistics: { [weak self] text in
+            DispatchQueue.main.async {
+                guard let self, self.epoch == id else { return }
+                self.stats = text
+            }
+        }, problem: { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self, self.epoch == id else { return }
+                self.error = error.localizedDescription
+            }
+        }, closed: { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self, self.epoch == id else { return }
+                self.reset()
+                if let error { self.error = error.localizedDescription }
+            }
+        })
+        viewer.setMuted(muted)
     }
 
     func apply() {
@@ -317,6 +336,7 @@ final class ClientController {
         pendingConnection = nil
         deviceConfirmation = nil
         session = nil
+        cloudSession = false
         active = nil
         supportsTextInput = false
         configuration = nil

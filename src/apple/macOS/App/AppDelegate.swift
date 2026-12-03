@@ -7,6 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let host = HostController()
     let client = ClientController()
     let cloud = CloudModel()
+    lazy var cloudConnections = CloudConnections(cloud: cloud, host: host, client: client)
 
     private weak var mainWindow: NSWindow?
     private var hideInitialWindow = false
@@ -27,6 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hideInitialWindow = hideInitialWindow || launchedAsLoginItem
         host.launch()
         cloud.restore()
+        cloudConnections.start()
         finishedLaunching = true
         scheduleInitialWindowClose()
     }
@@ -38,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        cloudConnections.shutdown()
         client.disconnect()
         host.stop(persist: false)
     }

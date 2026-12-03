@@ -67,3 +67,5 @@ The wire protocol and fixtures live in [docs/protocol](docs/protocol/krdesk-1.md
 ## Cloud platform demo
 
 Run the [Go cloud demo](src/cloud-platform-demo/README.md) to create an account and manage device registrations in the browser. The [cloud platform protocol](docs/protocol/cloud-platform.md) documents the client-facing HTTP API.
+
+On the host Mac, enable **允许同账号设备控制本机** under **设置 → 高级设置 → 云平台**. On a signed-in Mac or Android viewer, choose **连接** next to the host in the cloud device list. For cross-network connections, deploy the cloud API behind HTTPS and advertise a reachable UDP STUN server. See the [P2P protocol](docs/protocol/p2p.md).

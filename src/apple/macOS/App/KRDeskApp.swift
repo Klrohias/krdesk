@@ -10,7 +10,7 @@ struct KRDeskApp: App {
 
     var body: some Scene {
         Window("krdesk", id: AppWindow.main) {
-            MainView(host: delegate.host, client: delegate.client, cloud: delegate.cloud)
+            MainView(host: delegate.host, client: delegate.client, cloud: delegate.cloud, cloudConnections: delegate.cloudConnections)
                 .background {
                     MainWindowLifecycle(didAttach: delegate.attachMainWindow)
                         .allowsHitTesting(false)

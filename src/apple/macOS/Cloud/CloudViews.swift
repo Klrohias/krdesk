@@ -2,6 +2,7 @@ import SwiftUI
 
 struct CloudSettingsView: View {
     let cloud: CloudModel
+    let connections: CloudConnections
     @State private var address = ""
 
     var body: some View {
@@ -24,6 +25,14 @@ struct CloudSettingsView: View {
                 Text("请输入 HTTPS 地址。本机或局域网的测试服务可使用 HTTP。")
                     .font(.caption).foregroundStyle(.red)
             }
+            Toggle("允许同账号设备控制本机", isOn: Binding(get: { connections.hosting }, set: connections.setHosting))
+                .toggleStyle(.switch)
+                .disabled(!cloud.available)
+            if cloud.enabled, cloud.session != nil, cloud.signaling == nil {
+                Text("云直连需要 HTTPS，或使用本机回环地址联调。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let error = connections.hostError { Text(error).font(.caption).foregroundStyle(.red) }
         }
         .onAppear { address = cloud.address }
     }
@@ -87,6 +96,9 @@ struct CloudAccountView: View {
 
 struct CloudDevicesView: View {
     let cloud: CloudModel
+    let connections: CloudConnections
+    let client: ClientController
+    @Environment(\.openWindow) private var openWindow
     @State private var renaming: CloudDevice?
     @State private var newName = ""
 
@@ -100,6 +112,15 @@ struct CloudDevicesView: View {
                     .disabled(cloud.loading)
             }
             if let error = cloud.error { Text(error).font(.caption).foregroundStyle(.red) }
+            if let error = connections.viewerError { Text(error).font(.caption).foregroundStyle(.red) }
+            if connections.connecting {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("正在建立 P2P 连接…")
+                    Spacer()
+                    Button("取消", action: connections.cancelOutgoing)
+                }
+            }
             if cloud.devices.isEmpty && !cloud.loading && cloud.error == nil {
                 Text("该账号下暂无已注册设备。").foregroundStyle(.secondary)
             }
@@ -113,6 +134,10 @@ struct CloudDevicesView: View {
                     }
                     Spacer()
                     if device.id == cloud.localDevice?.id { Text("本机").font(.caption).foregroundStyle(.secondary) }
+                    if device.canConnect, device.id != cloud.localDevice?.id, cloud.signaling != nil {
+                        Button("连接") { connections.connect(device) { openWindow(id: AppWindow.viewer) } }
+                            .disabled(connections.connecting || client.connecting || client.canShowViewer)
+                    }
                     Button("重命名") {
                         newName = device.name
                         renaming = device

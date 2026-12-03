@@ -5,6 +5,8 @@ import KRDeskCore
 final class HostSession {
     let id = UUID()
     private let link: any SessionConnection
+    private let cloud: CloudAdmission?
+    var isCloud: Bool { cloud != nil }
     private weak var host: HostController?
     private var stage = Stage.hello
     private var capture: DesktopCapture?
@@ -19,9 +21,10 @@ final class HostSession {
 
     private enum Stage { case hello, code, active, closed }
 
-    init(link: any SessionConnection, host: HostController) {
+    init(link: any SessionConnection, host: HostController, cloud: CloudAdmission? = nil) {
         self.link = link
         self.host = host
+        self.cloud = cloud
     }
 
     func start() {
@@ -94,7 +97,13 @@ final class HostSession {
                 link.send(.welcome, Wire.Welcome(codec: codec, desktop: host.desktop, features: features))
             case (.code, .authenticate):
                 let auth = try message.decode(Wire.Authentication.self)
-                let result = host.admit(auth.code, from: address, for: id)
+                let result: Wire.Result
+                if let cloud {
+                    result = cloud.matches(auth) ? host.admitCloud(for: id) : .invalidCode
+                } else {
+                    result = auth.cloudSession.isEmpty && auth.cloudProof.isEmpty
+                        ? host.admit(auth.code, from: address, for: id) : .invalidCode
+                }
                 link.send(.authResult, Wire.Reply(result, settings: result == .accepted ? settings : nil))
                 guard result == .accepted else { terminate(gracefully: true); return }
                 stage = .active
@@ -172,5 +181,19 @@ final class HostSession {
                 self.link.send(.settingsResult, Wire.Reply(.invalidSettings, settings: self.settings))
             }
         }
+    }
+}
+
+struct CloudAdmission: Sendable {
+    let invitation: String
+    let proof: String
+    let permitted: @MainActor @Sendable () -> Bool
+
+    @MainActor
+    func matches(_ auth: Wire.Authentication) -> Bool {
+        let expected = Array(proof.utf8)
+        let supplied = Array(auth.cloudProof.utf8)
+        return permitted() && auth.code.isEmpty && auth.cloudSession == invitation && expected.count == supplied.count &&
+            zip(expected, supplied).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
     }
 }

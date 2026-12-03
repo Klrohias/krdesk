@@ -18,14 +18,16 @@ import (
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "HTTP listen address")
 	path := flag.String("db", "data/krdesk.sqlite", "SQLite database path")
+	stun := flag.String("stun", "", "UDP address for the built-in STUN service")
+	stunURL := flag.String("stun-url", "", "Public STUN URL advertised to clients")
 	flag.Parse()
 
-	if err := run(*addr, *path); err != nil {
+	if err := run(*addr, *path, *stun, *stunURL); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(addr, path string) error {
+func run(addr, path, stunAddr, stunURL string) error {
 	db, err := openDatabase(path)
 	if err != nil {
 		return err
@@ -35,7 +37,18 @@ func run(addr, path string) error {
 		return err
 	}
 	defer pool.Close()
-	return newApp(db).Listen(addr)
+	var urls []string
+	if stunURL != "" {
+		urls = append(urls, stunURL)
+	}
+	if stunAddr != "" {
+		listener, err := startSTUN(stunAddr)
+		if err != nil {
+			return err
+		}
+		defer listener.Close()
+	}
+	return newApp(db, urls...).Listen(addr)
 }
 
 func openDatabase(path string) (*gorm.DB, error) {

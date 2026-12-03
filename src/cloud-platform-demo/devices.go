@@ -21,6 +21,7 @@ type device struct {
 	Platform       string    `gorm:"not null" json:"platform"`
 	CreatedAt      time.Time `json:"created_at"`
 	UpdatedAt      time.Time `json:"updated_at"`
+	P2PAvailable   bool      `gorm:"-" json:"p2p_available"`
 }
 
 func (s server) listDevices(c fiber.Ctx) error {
@@ -28,6 +29,9 @@ func (s server) listDevices(c fiber.Ctx) error {
 	if err := s.db.Where("account_id = ?", currentSession(c).AccountID).
 		Order("created_at DESC, id ASC").Find(&devices).Error; err != nil {
 		return err
+	}
+	for index := range devices {
+		devices[index].P2PAvailable = s.peers.available(devices[index])
 	}
 	return c.JSON(fiber.Map{"devices": devices})
 }

@@ -39,6 +39,12 @@ internal class CloudModel(context: Context, private val scope: CoroutineScope) {
 
     private val endpoint get() = CloudApi.endpoint(address)
     val available get() = enabled && endpoint != null
+    val connection: CloudConnection?
+        get() {
+            val url = endpoint?.takeIf { enabled } ?: return null
+            val active = session?.takeIf { it.expiresAt > Instant.now() } ?: return null
+            return CloudConnection(url, active.token, installation).takeIf { it.available }
+        }
     val localDevice get() = devices.firstOrNull { it.installation == installation }
 
     init { restore() }

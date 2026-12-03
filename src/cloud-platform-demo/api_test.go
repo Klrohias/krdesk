@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http/httptest"
 	"path/filepath"
@@ -101,6 +103,48 @@ func TestDeviceOwnershipAndRegistrationLifecycle(t *testing.T) {
 	if otherDevice.ID == first.ID {
 		t.Fatal("the same installation UUID must yield a separate registration for each account")
 	}
+
+	var viewerSession struct {
+		Token string `json:"access_token"`
+	}
+	request("POST", api+"/sessions", "", `{"username":"owner","password":"testing-password"}`, 201, &viewerSession)
+	var viewer device
+	request("PUT", api+"/devices/installations/"+uuid.NewString(), viewerSession.Token,
+		`{"name":"Viewer","platform":"android"}`, 200, &viewer)
+	const signal = api + "/p2p"
+	for _, binding := range []struct{ token, id string }{
+		{owner, first.InstallationID}, {viewerSession.Token, viewer.InstallationID}, {other, otherDevice.InstallationID},
+	} {
+		request("PUT", signal+"/device", binding.token, `{"installation_id":"`+binding.id+`"}`, 200, nil)
+	}
+	request("PUT", signal+"/device", viewerSession.Token, `{"installation_id":"`+first.InstallationID+`"}`, 409, nil)
+	request("PUT", signal+"/presence", viewerSession.Token, "", 403, nil)
+	request("PUT", signal+"/presence", owner, "", 204, nil)
+	for _, record := range list(owner) {
+		if record.P2PAvailable != (record.ID == first.ID) {
+			t.Fatalf("unexpected presence for %s", record.ID)
+		}
+	}
+	secret := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	desc := fmt.Sprintf(`{"password":"%s","pin":"%s","candidates":[{"host":"127.0.0.1","port":12345}]}`, secret, secret)
+	offer := fmt.Sprintf(`{"target_id":"%s","offer":%s}`, first.ID, desc)
+	request("POST", signal+"/connections", other, offer, 404, nil)
+	var invited invitation
+	request("POST", signal+"/connections", viewerSession.Token, offer, 201, &invited)
+	path := signal + "/connections/" + invited.ID
+	request("GET", path, other, "", 404, nil)
+	answer := `{"accept":true,"answer":` + desc + `}`
+	request("PUT", path+"/answer", viewerSession.Token, answer, 404, nil)
+	request("PUT", path+"/answer", owner, answer, 200, nil)
+	request("PUT", path+"/consume", owner, "", 204, nil)
+	request("PUT", path+"/consume", owner, "", 409, nil)
+	request("POST", signal+"/connections", viewerSession.Token, offer, 201, &invited)
+	path = signal + "/connections/" + invited.ID
+	request("DELETE", signal+"/presence", owner, "", 204, nil)
+	request("GET", path, viewerSession.Token, "", 404, nil)
+	request("PUT", signal+"/presence", owner, "", 204, nil)
+	request("DELETE", api+"/devices/"+viewer.ID, viewerSession.Token, "", 204, nil)
+	request("POST", signal+"/connections", viewerSession.Token, offer, 404, nil)
 
 	request("DELETE", installation, owner, "", 204, nil)
 	request("DELETE", installation, owner, "", 204, nil)

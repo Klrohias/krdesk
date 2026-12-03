@@ -63,7 +63,7 @@ Demo sessions expire after 24 hours. Each sign-in creates an independent session
 }
 ```
 
-- The device list contains registrations for the current account, newest first. An empty list returns `{"devices":[]}`. The `updated_at` field records when the registration details were last updated. A future signaling protocol will define online status.
+- The device list contains registrations for the current account, newest first. An empty list returns `{"devices":[]}`. The `updated_at` field records when the registration details were last updated. The `p2p_available` field reflects the current host lease for [same-account P2P connections](p2p.md).
 - To unregister the local installation, delete by `installation_id`. To remove a device from the management UI, delete by the `id` returned in the device list. Repeating a deletion with the same valid ID returns `204`. The server returns the same response for an ID outside the current account and an ID that does not exist.
 - Removing a device deletes its registration record. Registering again after removal creates a new `id`. macOS, Windows and Android register the local installation after an explicit sign-in and unregister it before revoking the session during sign-out. Resuming a saved session only fetches the device list, so an installation removed from the management UI stays removed until the user signs in again.
 - Disabling cloud features pauses requests and hides the account and cloud devices. Clients retain the saved session for that API URL and resume it on re-enable while the token remains valid.
@@ -90,6 +90,6 @@ API errors use `{"error":{"code":"unauthorized","message":"Sign in with a valid 
 
 Missing, expired, or revoked tokens receive `401 unauthorized` with the `WWW-Authenticate: Bearer` header. Clients should also handle error responses from proxies that are not JSON.
 
-## Future connection capabilities
+## Same-account remote connections
 
-Future revisions can add device identity binding, online status, and connection signaling using the existing account and device IDs. For same-account connections without an access code, the host must verify account-level authorization for the connection. The connection provider handles peer-to-peer hole punching and relay setup, then hands the established connection to the existing QUIC session entry point. See the [connection architecture](connection-architecture.md).
+macOS and Android can use the device list to initiate a same-account connection. The host authenticates a one-time connection invitation before accepting desktop input or sending media. See the [P2P protocol](p2p.md) and the [connection architecture](connection-architecture.md).

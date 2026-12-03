@@ -33,11 +33,14 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         viewer = ViewerModel(applicationContext, scope)
+        val cloud = (application as KRDeskApplication).cloud
         setContent {
             val dark = isSystemInDarkTheme()
             val colors = remember(dark) { if (dark) darkColorScheme() else lightColorScheme() }
             MiuixTheme(colors = colors) {
                 Surface(Modifier.fillMaxSize()) {
+                    val cloudConnection = cloud.connection
+                    LaunchedEffect(cloudConnection) { viewer.updateCloud(cloudConnection) }
                     LaunchedEffect(viewer.active) {
                         val bars = WindowCompat.getInsetsController(window, window.decorView)
                         if (viewer.active) {
@@ -50,7 +53,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     ViewerHome(
-                        viewer, (application as KRDeskApplication).cloud,
+                        viewer, cloud,
                         openSettings = { startActivity(Intent(this, CloudSettingsActivity::class.java)) },
                         openAccount = { startActivity(Intent(this, CloudAccountActivity::class.java)) },
                     )
