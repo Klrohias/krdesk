@@ -14,7 +14,7 @@ The control stream carries Protobuf records. Video shards, Opus packets and poin
 ## Platform boundaries
 
 - macOS viewer and host sessions consume `SessionConnection`. `DirectQUICConnections` supplies the viewer connection and `QUICListener` supplies the host connection. Another provider hands an incoming connection to `HostController.accept`.
-- Windows `Viewer.Connect` takes a connection factory. `DirectConnection` establishes TLS, and `Peer` implements the session channels. The direct host listener passes a peer and its admission source to the session handler.
+- Windows `transport` establishes TLS with Quinn and rustls. The Rust host and viewer sessions use the resulting connection to open control and recovery streams and exchange datagrams. The host uses the peer IP address as its admission source.
 - Android `Session` takes a `SessionConnector` and consumes its `SessionConnection`. The current connector uses Kwik and verifies the pinned identity before returning the control channel.
 
 ## Connection lifecycle
@@ -28,9 +28,9 @@ A matching `keyframeAck` resumes dependent frames immediately. Desktop hosts all
 
 Apple implements these rules with Network.framework. The dialer starts its `NWConnectionGroup` in DATAGRAM mode and extracts stream 0. `QUICLink` owns readiness, control framing and teardown on one serial queue. `DatagramChannel` owns the lossy flow and `RecoveryStreams` advances the receive limit when a stream is retired.
 
-Windows uses the `Meziantou.Framework.MsQuic` NuGet API for QUIC streams, DATAGRAM and certificate validation. The C# connection owns the control writer, bounded media delivery and recovery tasks. NuGet supplies the OpenSSL MsQuic runtime for Windows 10 and 11.
+Windows uses Quinn for QUIC streams and DATAGRAM and rustls to verify proof of possession of the pinned P-256 key. Its Rust session tasks own the control stream, bounded media delivery and recovery tasks.
 
-`src/apple/Checks/run.sh transport --load` and `dotnet run --project src/windows/Checks -- --transport` exercise connection setup, DATAGRAM traffic and repeated recovery streams. Both checks repeat connections against one listener.
+`src/apple/Checks/run.sh transport --load` and `cargo test --manifest-path src/windows/Cargo.toml transport::tests` exercise connection setup, DATAGRAM traffic and repeated recovery streams. The default Windows test transports QUIC packets through memory. On a machine with working loopback UDP, run the Windows socket check with `cargo test --manifest-path src/windows/Cargo.toml windows_dual_stack_udp -- --ignored`.
 
 ## Additional reliable channels
 

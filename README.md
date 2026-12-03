@@ -6,7 +6,9 @@ Current builds use the application identity `com.klrotech.krdesk` and start with
 
 ## Run the Windows app
 
-The WPF app supports Windows 10 22H2 and Windows 11 x64. Build the self-contained ZIP with `pwsh -File src/windows/publish.ps1`, extract `dist/krdesk-windows-x64.zip`, and run `krdesk.exe`. See the Windows instructions for setup, system requirements and verification. [Windows documentation](src/windows/README.md)
+The Rust and GPUI app supports direct hosting and viewing on Windows x64. Build the ZIP with `pwsh -File src/windows/publish.ps1`, extract `dist/krdesk-windows-rust-x64.zip`, and run `krdesk.exe`. See the Windows instructions for setup, system requirements and verification. [Windows documentation](src/windows/README.md)
+
+The Windows sidebar offers **远程协助**, **设备列表**, and **设置**. Configure the cloud service under **设置 → 高级设置**. After signing in from the sidebar, view and rename the account's registered devices in **设备列表**. The Windows notification area can manage an incoming session while the main window is hidden.
 
 ## Run the macOS app
 
