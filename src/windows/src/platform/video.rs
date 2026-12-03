@@ -10,6 +10,7 @@ use windows::{
             Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
             Direct3D11::*,
             Dxgi::{Common::*, *},
+            Gdi::{self, BITMAPINFO, BITMAPINFOHEADER, HBITMAP, HDC, HGDIOBJ},
         },
         Media::MediaFoundation::*,
         System::Com::{
@@ -51,6 +52,60 @@ impl Drop for MediaFoundation {
 }
 
 pub struct Capture {
+    backend: Backend,
+    pub width: u32,
+    pub height: u32,
+}
+
+enum Backend {
+    Dxgi(Duplication),
+    Gdi(DesktopBitmap),
+}
+
+impl Capture {
+    #[cfg(test)]
+    pub fn new(display: RECT) -> Result<Self> {
+        Self::open_desktop_backend(display, false, false)
+    }
+
+    pub fn open_desktop_backend(display: RECT, secure: bool, prefer_bitmap: bool) -> Result<Self> {
+        if secure && prefer_bitmap {
+            return Self::bitmap(display);
+        }
+        match Duplication::new(display) {
+            Ok(capture) => Ok(Self {
+                width: capture.width,
+                height: capture.height,
+                backend: Backend::Dxgi(capture),
+            }),
+            Err(error) if secure => Self::bitmap(display)
+                .with_context(|| format!("安全桌面 DXGI 采集不可用: {error:#}")),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn bitmap(display: RECT) -> Result<Self> {
+        let bitmap = DesktopBitmap::new(display)?;
+        Ok(Self {
+            width: bitmap.width,
+            height: bitmap.height,
+            backend: Backend::Gdi(bitmap),
+        })
+    }
+
+    pub fn read(&mut self, nv12: &mut [u8]) -> Result<bool> {
+        match &mut self.backend {
+            Backend::Dxgi(capture) => capture.read(nv12),
+            Backend::Gdi(capture) => capture.read(nv12),
+        }
+    }
+
+    pub fn uses_bitmap(&self) -> bool {
+        matches!(self.backend, Backend::Gdi(_))
+    }
+}
+
+struct Duplication {
     desktop: IDXGIOutputDuplication,
     context: ID3D11DeviceContext,
     staging: ID3D11Texture2D,
@@ -62,7 +117,7 @@ pub struct Capture {
     pub height: u32,
 }
 
-impl Capture {
+impl Duplication {
     pub fn new(display: RECT) -> Result<Self> {
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
@@ -223,24 +278,130 @@ impl Capture {
             }
             (&self.rotated[..], self.width * 4)
         };
-        let (y, uv) = nv12.split_at_mut((self.width * self.height) as usize);
-        let mut target = YuvBiPlanarImageMut {
-            y_plane: BufferStoreMut::Borrowed(y),
-            y_stride: self.width,
-            uv_plane: BufferStoreMut::Borrowed(uv),
-            uv_stride: self.width,
-            width: self.width,
-            height: self.height,
+        convert_bgra(bgra, stride, self.width, self.height, nv12)
+    }
+}
+
+fn convert_bgra(bgra: &[u8], stride: u32, width: u32, height: u32, nv12: &mut [u8]) -> Result<()> {
+    let (y, uv) = nv12.split_at_mut((width * height) as usize);
+    let mut target = YuvBiPlanarImageMut {
+        y_plane: BufferStoreMut::Borrowed(y),
+        y_stride: width,
+        uv_plane: BufferStoreMut::Borrowed(uv),
+        uv_stride: width,
+        width,
+        height,
+    };
+    yuv::bgra_to_yuv_nv12(
+        &mut target,
+        bgra,
+        stride,
+        YuvRange::Limited,
+        YuvStandardMatrix::Bt709,
+        YuvConversionMode::Balanced,
+    )?;
+    Ok(())
+}
+
+struct DesktopBitmap {
+    display: RECT,
+    screen: HDC,
+    memory: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    pixels: *mut u8,
+    width: u32,
+    height: u32,
+}
+
+impl DesktopBitmap {
+    fn new(display: RECT) -> Result<Self> {
+        let width = (display.right - display.left).max(0) as u32 & !1;
+        let height = (display.bottom - display.top).max(0) as u32 & !1;
+        validate_size(width, height)?;
+        let mut frame = Self {
+            display,
+            screen: HDC::default(),
+            memory: HDC::default(),
+            bitmap: HBITMAP::default(),
+            previous: HGDIOBJ::default(),
+            pixels: ptr::null_mut(),
+            width,
+            height,
         };
-        yuv::bgra_to_yuv_nv12(
-            &mut target,
-            bgra,
-            stride,
-            YuvRange::Limited,
-            YuvStandardMatrix::Bt709,
-            YuvConversionMode::Balanced,
-        )?;
-        Ok(())
+        unsafe {
+            frame.screen = Gdi::GetDC(None);
+            ensure!(!frame.screen.is_invalid(), "无法获取安全桌面的显示设备");
+            frame.memory = Gdi::CreateCompatibleDC(Some(frame.screen));
+            ensure!(!frame.memory.is_invalid(), "无法创建设备上下文");
+            let bitmap = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: Gdi::BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut pixels = ptr::null_mut();
+            frame.bitmap = Gdi::CreateDIBSection(
+                Some(frame.screen),
+                &bitmap,
+                Gdi::DIB_RGB_COLORS,
+                &mut pixels,
+                None,
+                0,
+            )?;
+            frame.pixels = pixels.cast();
+            frame.previous = Gdi::SelectObject(frame.memory, frame.bitmap.into());
+            ensure!(
+                !frame.previous.is_invalid() && !frame.pixels.is_null(),
+                "无法选取安全桌面位图"
+            );
+        }
+        Ok(frame)
+    }
+
+    fn read(&mut self, nv12: &mut [u8]) -> Result<bool> {
+        unsafe {
+            Gdi::BitBlt(
+                self.memory,
+                0,
+                0,
+                self.width as i32,
+                self.height as i32,
+                Some(self.screen),
+                self.display.left,
+                self.display.top,
+                Gdi::SRCCOPY | Gdi::CAPTUREBLT,
+            )?;
+            Gdi::GdiFlush().ok()?;
+            let bgra = slice::from_raw_parts(self.pixels, (self.width * self.height * 4) as usize);
+            convert_bgra(bgra, self.width * 4, self.width, self.height, nv12)?;
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for DesktopBitmap {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.previous.is_invalid() {
+                let _ = Gdi::SelectObject(self.memory, self.previous);
+            }
+            if !self.bitmap.is_invalid() {
+                let _ = Gdi::DeleteObject(self.bitmap.into());
+            }
+            if !self.memory.is_invalid() {
+                let _ = Gdi::DeleteDC(self.memory);
+            }
+            if !self.screen.is_invalid() {
+                let _ = Gdi::ReleaseDC(None, self.screen);
+            }
+        }
     }
 }
 
@@ -998,7 +1159,7 @@ mod tests {
     fn desktop_capture_encodes_primary_display() -> Result<()> {
         let _mf = MediaFoundation::start()?;
         ensure!(
-            crate::platform::input::desktop_available(),
+            crate::platform::desktop::available(crate::platform::desktop::Scope::User),
             "当前桌面不可用"
         );
         let mut capture = Capture::new(crate::platform::input::primary_display()?)?;

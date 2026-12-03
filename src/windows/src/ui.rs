@@ -1,4 +1,7 @@
+mod host;
 mod pages;
+
+use host::ServiceStatus;
 
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
@@ -22,7 +25,8 @@ use tokio::{
 use crate::{
     auth::{self, CodeMode},
     platform::tray::{Action as TrayAction, Tray},
-    preferences::{self, Preferences, Target},
+    preferences::{self, HostMode, Preferences, Target},
+    service,
     session::{self, HostEvent, HostOptions, ViewCommand, ViewEvent, ViewerOptions},
     transport::Store,
     wire::{
@@ -119,11 +123,13 @@ fn field(
 
 struct HostHandle {
     stop: watch::Sender<bool>,
+    finished: watch::Receiver<bool>,
     disconnect: Option<watch::Sender<bool>>,
     connected: bool,
     fingerprint: Option<String>,
     code: Option<String>,
     detail: String,
+    input_error: Option<String>,
 }
 
 struct ViewHandle {
@@ -138,6 +144,7 @@ struct ViewHandle {
     text_open: bool,
     muted: bool,
     image: Option<Arc<RenderImage>>,
+    desktop_switching: bool,
     detail: String,
     sequence: u32,
     modifiers: Modifiers,
@@ -156,6 +163,9 @@ struct Desk {
     cloud: CloudState,
     fixed_saved: bool,
     startup: bool,
+    service: ServiceStatus,
+    service_busy: bool,
+    service_revision: u64,
     tray: Option<Tray>,
     address: Entity<InputState>,
     view_port: Entity<InputState>,
@@ -190,6 +200,7 @@ impl Desk {
         cx.defer_in(window, |this, _, cx| {
             this.restore_cloud(cx);
         });
+        Self::observe_service(runtime.clone(), cx);
         let focus = cx.focus_handle();
         let committed = field(window, cx, "", "输入要发送的文字", false);
         let view_code = field(window, cx, "", "主机显示的访问码", true);
@@ -199,6 +210,9 @@ impl Desk {
         let desk = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             desk.update(cx, |this, _| {
+                if this.service_busy {
+                    return false;
+                }
                 if this.host.is_some()
                     && let Some(tray) = &this.tray
                 {
@@ -277,6 +291,9 @@ impl Desk {
             cloud,
             fixed_saved,
             startup: preferences::startup_enabled(),
+            service: ServiceStatus::Checking,
+            service_busy: false,
+            service_revision: 0,
             tray,
             focus,
             committed,
@@ -340,35 +357,23 @@ impl Desk {
         if self.host.is_some() {
             return;
         }
-        let options = (|| -> Result<_> {
-            let fixed_code = if self.mode == CodeMode::Temporary {
-                String::new()
-            } else {
-                String::from_utf8(preferences::read_secret("fixed-code")?.unwrap_or_default())?
-            };
-            ensure!(
-                self.mode == CodeMode::Temporary || auth::valid_code(&fixed_code),
-                "请先在远程设置中保存固定访问码"
-            );
-            Ok(HostOptions {
-                port: self.preferences.host_port,
-                mode: self.mode,
-                fixed_code,
-            })
-        })();
+        let options = self.host_options(true);
         match options {
             Ok(options) => {
                 let (stop, stopped) = watch::channel(false);
                 let (events, mut incoming) = mpsc::unbounded_channel();
+                let (completed, finished) = watch::channel(false);
                 let task = self.runtime.spawn(session::host(options, events, stopped));
                 self.host_status.clear();
                 self.host = Some(HostHandle {
                     stop,
+                    finished,
                     disconnect: None,
                     connected: false,
                     fingerprint: None,
                     code: None,
                     detail: String::new(),
+                    input_error: None,
                 });
                 cx.spawn(async move |this, cx| {
                     while let Some(event) = incoming.recv().await {
@@ -388,8 +393,13 @@ impl Desk {
                                             host.connected = connected;
                                             host.code = code;
                                             host.disconnect = disconnect;
+                                            if !connected {
+                                                host.input_error = None;
+                                            }
                                         }
                                         HostEvent::Detail(detail) => host.detail = detail,
+                                        HostEvent::InputStatus(error) => host.input_error = error,
+                                        HostEvent::NetworkCheck(_) => {}
                                     }
                                     this.update_tray();
                                     cx.notify();
@@ -407,11 +417,14 @@ impl Desk {
                     let _ = this.update(cx, |this, cx| {
                         this.host = None;
                         this.update_tray();
-                        this.host_status = status
-                            .err()
-                            .map_or_else(|| "接入已关闭".to_owned(), |error| format!("{error:#}"));
+                        if !this.service_busy {
+                            this.host_status = status
+                                .err()
+                                .map_or_else(String::new, |error| format!("{error:#}"));
+                        }
                         cx.notify();
                     });
+                    completed.send_replace(true);
                 })
                 .detach();
             }
@@ -437,13 +450,9 @@ impl Desk {
     }
 
     fn update_tray(&mut self) {
+        let state = self.host_snapshot();
         if let Some(tray) = &mut self.tray {
-            tray.update(
-                self.host
-                    .as_ref()
-                    .is_some_and(|host| host.fingerprint.is_some()),
-                self.host.as_ref().is_some_and(|host| host.connected),
-            );
+            tray.update(state.enabled, state.connected);
         }
     }
 
@@ -454,25 +463,20 @@ impl Desk {
                     tray.show();
                 }
             }
-            TrayAction::ToggleHost if self.host.is_some() => self.stop_host(cx),
             TrayAction::ToggleHost => {
-                self.start_host(cx);
-                if self.host.is_none()
+                self.toggle_host(cx);
+                if !self.host_status.is_empty()
                     && let Some(tray) = &self.tray
                 {
                     tray.show();
                 }
             }
-            TrayAction::Disconnect => {
-                if let Some(disconnect) =
-                    self.host.as_ref().and_then(|host| host.disconnect.as_ref())
-                {
-                    disconnect.send_replace(true);
-                }
-            }
+            TrayAction::Disconnect => self.disconnect_host(cx),
             TrayAction::Quit => {
-                self.stop_for_exit();
-                cx.quit();
+                if !self.service_busy {
+                    self.stop_for_exit();
+                    cx.quit();
+                }
             }
         }
     }
@@ -523,6 +527,7 @@ impl Desk {
             text_open: false,
             muted: false,
             image: None,
+            desktop_switching: false,
             detail: "正在连接".into(),
             sequence: 0,
             modifiers: Modifiers::default(),
@@ -562,6 +567,11 @@ impl Desk {
                                     view.detail = message;
                                 }
                                 ViewEvent::Detail(detail) => view.detail = detail,
+                                ViewEvent::DesktopSwitching(switching) => {
+                                    view.desktop_switching = switching;
+                                    view.remote_buttons = [false; 3];
+                                    view.modifiers = Modifiers::default();
+                                }
                             }
                             cx.notify();
                         }
@@ -626,6 +636,13 @@ impl Desk {
     }
 
     fn input(&mut self, event: Event) {
+        if self
+            .viewer
+            .as_ref()
+            .is_some_and(|view| view.desktop_switching)
+        {
+            return;
+        }
         self.command(ViewCommand::Input(pb::Input { event: Some(event) }));
     }
 
@@ -640,6 +657,13 @@ impl Desk {
     }
 
     fn pointer(&mut self, position: Point<Pixels>, clamp: bool) -> Option<pb::Pointer> {
+        if self
+            .viewer
+            .as_ref()
+            .is_some_and(|view| view.desktop_switching)
+        {
+            return None;
+        }
         let bounds = self.viewport.get()?;
         if !clamp && !bounds.contains(&position) {
             return None;
@@ -743,20 +767,6 @@ impl Desk {
     fn render_home(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let connecting = self.viewer.is_some();
         let connected = self.viewer.as_ref().is_some_and(|view| view.active);
-        let host_open = self.host.is_some();
-        let host_status = self
-            .host
-            .as_ref()
-            .map(|host| {
-                if host.connected {
-                    "会话进行中"
-                } else if host.fingerprint.is_some() {
-                    "等待连接"
-                } else {
-                    "正在启动"
-                }
-            })
-            .unwrap_or("接入关闭");
         let view_status = if connected {
             "会话进行中"
         } else if connecting {
@@ -764,7 +774,6 @@ impl Desk {
         } else {
             "待连接"
         };
-        let host = self.host.as_ref();
         let view = self.viewer.as_ref();
         div()
             .flex()
@@ -862,114 +871,7 @@ impl Desk {
                                 div.child(note(self.view_status.clone(), ALERT))
                             }),
                     )
-                    .child(
-                        card("允许控制本机", host_status, host_open)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(note(
-                                        format!("UDP {}", self.preferences.host_port),
-                                        MUTED,
-                                    ))
-                                    .child(
-                                        Button::new("access-settings")
-                                            .ghost()
-                                            .label("接入设置")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.destination = Destination::Settings;
-                                                this.settings_tab = SettingsTab::Remote;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .when(self.mode == CodeMode::Fixed, |section| {
-                                section.child(note("使用设置中保存的固定访问码。", MUTED))
-                            })
-                            .when(host_open && self.tray.is_some(), |section| {
-                                section.child(note("关闭窗口后，仍可从通知区域管理接入。", MUTED))
-                            })
-                            .child(if host.is_some() {
-                                Button::new("host-stop")
-                                    .label("关闭接入")
-                                    .on_click(cx.listener(|this, _, _, cx| this.stop_host(cx)))
-                            } else {
-                                Button::new("host-start")
-                                    .primary()
-                                    .label("开启接入")
-                                    .on_click(cx.listener(|this, _, _, cx| this.start_host(cx)))
-                            })
-                            .when_some(
-                                host.and_then(|host| host.disconnect.clone()),
-                                |section, disconnect| {
-                                    section.child(
-                                        Button::new("disconnect-incoming")
-                                            .label("断开当前会话")
-                                            .on_click(move |_, _, _| {
-                                                disconnect.send_replace(true);
-                                            }),
-                                    )
-                                },
-                            )
-                            .when_some(host.and_then(|host| host.code.clone()), |section, code| {
-                                let copied = code.clone();
-                                section.child(
-                                    div()
-                                        .flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(label("临时访问码"))
-                                        .child(
-                                            div()
-                                                .text_color(rgb(ACCENT))
-                                                .font_family("Consolas")
-                                                .text_lg()
-                                                .child(code),
-                                        )
-                                        .child(Button::new("copy-code").label("复制").on_click(
-                                            move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copied.clone(),
-                                                ))
-                                            },
-                                        )),
-                                )
-                            })
-                            .when_some(
-                                host.and_then(|host| host.fingerprint.clone()),
-                                |section, pin| {
-                                    let copied = pin.clone();
-                                    section
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .child(label("本机设备指纹"))
-                                                .child(
-                                                    Button::new("copy-pin").label("复制").on_click(
-                                                        move |_, _, cx| {
-                                                            cx.write_to_clipboard(
-                                                                ClipboardItem::new_string(
-                                                                    copied.clone(),
-                                                                ),
-                                                            )
-                                                        },
-                                                    ),
-                                                ),
-                                        )
-                                        .child(fingerprint(&pin))
-                                },
-                            )
-                            .when_some(host.filter(|host| !host.detail.is_empty()), |div, host| {
-                                div.child(note(host.detail.clone(), MUTED))
-                            })
-                            .when(!self.host_status.is_empty(), |div| {
-                                div.child(note(self.host_status.clone(), ALERT))
-                            }),
-                    ),
+                    .child(self.host_card(cx)),
             )
     }
 
@@ -1015,7 +917,9 @@ impl Desk {
     }
 
     fn render_viewer(&self, view: &ViewHandle, cx: &mut Context<Self>) -> impl IntoElement {
-        let image = view.image.clone();
+        let image = (!view.desktop_switching)
+            .then(|| view.image.clone())
+            .flatten();
         let viewport = self.viewport.clone();
         let mut video = div()
             .id("desktop")
@@ -1097,7 +1001,7 @@ impl Desk {
                 )
                 .size_full(),
             )
-            .when(view.image.is_none(), |video| {
+            .when(view.image.is_none() || view.desktop_switching, |video| {
                 video.child(
                     div()
                         .absolute()
@@ -1105,7 +1009,14 @@ impl Desk {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(note("正在等待主机画面", MUTED)),
+                        .child(note(
+                            if view.desktop_switching {
+                                "正在等待新的 Windows 桌面"
+                            } else {
+                                "正在等待主机画面"
+                            },
+                            MUTED,
+                        )),
                 )
             });
         for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {

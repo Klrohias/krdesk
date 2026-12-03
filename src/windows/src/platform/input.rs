@@ -1,13 +1,9 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, fmt};
 
 use anyhow::{Result, ensure};
 use windows::Win32::{
-    Foundation::{HANDLE, RECT},
+    Foundation::{GetLastError, RECT, SetLastError, WIN32_ERROR},
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint},
-    System::StationsAndDesktops::{
-        CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetUserObjectInformationW,
-        OpenInputDesktop, UOI_NAME,
-    },
     UI::{
         Input::KeyboardAndMouse::*,
         WindowsAndMessaging::{
@@ -21,28 +17,6 @@ use crate::wire::{
     newer,
     pb::{self, input::Event},
 };
-
-pub fn desktop_available() -> bool {
-    unsafe {
-        let Ok(desktop) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS)
-        else {
-            return false;
-        };
-        let mut name = [0u16; 128];
-        let read = GetUserObjectInformationW(
-            HANDLE(desktop.0),
-            UOI_NAME,
-            Some(name.as_mut_ptr().cast()),
-            size_of_val(&name) as u32,
-            None,
-        );
-        let _ = CloseDesktop(desktop);
-        read.is_ok()
-            && String::from_utf16_lossy(&name)
-                .trim_end_matches('\0')
-                .eq_ignore_ascii_case("Default")
-    }
-}
 
 pub fn primary_display() -> Result<RECT> {
     unsafe {
@@ -75,16 +49,16 @@ impl Injector {
         }
     }
 
-    pub fn pointer(&mut self, pointer: pb::Pointer) {
-        if !desktop_available()
-            || self
-                .sequence
-                .is_some_and(|seq| !newer(pointer.sequence, seq))
+    pub fn pointer(&mut self, pointer: pb::Pointer) -> Result<bool> {
+        if self
+            .sequence
+            .is_some_and(|seq| !newer(pointer.sequence, seq))
         {
-            return;
+            return Ok(false);
         }
+        emit(&[self.location(pointer)])?;
         self.sequence = Some(pointer.sequence);
-        emit(&[self.location(pointer)]);
+        Ok(true)
     }
 
     fn location(&self, pointer: pb::Pointer) -> INPUT {
@@ -115,13 +89,10 @@ impl Injector {
         }
     }
 
-    pub fn receive(&mut self, input: pb::Input, text_enabled: bool) -> Result<()> {
+    pub fn receive(&mut self, input: pb::Input, text_enabled: bool) -> Result<bool> {
         let Some(event) = input.event else {
             anyhow::bail!("空输入事件")
         };
-        if !desktop_available() {
-            return Ok(());
-        }
         match event {
             Event::Key(value) => {
                 ensure!(
@@ -129,13 +100,14 @@ impl Injector {
                     "无效按键事件"
                 );
                 let down = value.down == Some(true);
-                if let Some(event) = key(value.usage, down) {
-                    emit(&[event]);
-                    if down {
-                        self.keys.insert(value.usage);
-                    } else {
-                        self.keys.remove(&value.usage);
-                    }
+                let Some(event) = key(value.usage, down) else {
+                    return Ok(false);
+                };
+                emit(&[event])?;
+                if down {
+                    self.keys.insert(value.usage);
+                } else {
+                    self.keys.remove(&value.usage);
                 }
             }
             Event::Button(value) => {
@@ -145,8 +117,8 @@ impl Injector {
                 );
                 let pointer = checked_pointer(value.pointer)?;
                 let down = value.down == Some(true);
+                emit(&[self.location(pointer), button(value.button, down)])?;
                 self.note_pointer(pointer.sequence);
-                emit(&[self.location(pointer), button(value.button, down)]);
                 if down {
                     self.buttons.insert(value.button);
                 } else {
@@ -159,8 +131,8 @@ impl Injector {
                     "无效滚动事件"
                 );
                 let pointer = checked_pointer(value.pointer)?;
-                self.note_pointer(pointer.sequence);
                 let mut events = vec![self.location(pointer)];
+                let mut scroll = self.scroll;
                 for (index, (delta, flag)) in [
                     (value.dx, MOUSEEVENTF_HWHEEL),
                     (value.dy, MOUSEEVENTF_WHEEL),
@@ -168,16 +140,18 @@ impl Injector {
                 .into_iter()
                 .enumerate()
                 {
-                    self.scroll[index] += i64::from(delta) * 3;
-                    let wheel = self.scroll[index] / 120 * 120;
-                    self.scroll[index] %= 120;
+                    scroll[index] += i64::from(delta) * 3;
+                    let wheel = scroll[index] / 120 * 120;
+                    scroll[index] %= 120;
                     if wheel != 0 {
                         events.push(mouse(flag, wheel as i32, 0, 0));
                     }
                 }
-                emit(&events);
+                emit(&events)?;
+                self.scroll = scroll;
+                self.note_pointer(pointer.sequence);
             }
-            Event::ReleaseAll(_) => self.release_all(),
+            Event::ReleaseAll(_) => return self.release_all(),
             Event::Text(text) => {
                 ensure!(
                     text_enabled && (1..=900).contains(&text.len()),
@@ -195,10 +169,10 @@ impl Injector {
                         keyboard(scan, flags | KEYEVENTF_KEYUP),
                     ]);
                 }
-                emit(&events);
+                emit(&events)?;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn note_pointer(&mut self, sequence: u32) {
@@ -210,21 +184,25 @@ impl Injector {
         }
     }
 
-    fn release_all(&mut self) {
+    pub fn release_all(&mut self) -> Result<bool> {
         let events: Vec<_> = self
             .keys
-            .drain()
+            .iter()
+            .copied()
             .filter_map(|usage| key(usage, false))
-            .chain(self.buttons.drain().map(|usage| button(usage, false)))
+            .chain(self.buttons.iter().map(|&usage| button(usage, false)))
             .collect();
-        emit(&events);
+        emit(&events)?;
+        self.keys.clear();
+        self.buttons.clear();
         self.scroll = [0; 2];
+        Ok(!events.is_empty())
     }
 }
 
 impl Drop for Injector {
     fn drop(&mut self) {
-        self.release_all();
+        let _ = self.release_all();
     }
 }
 
@@ -234,12 +212,42 @@ fn checked_pointer(value: Option<pb::Pointer>) -> Result<pb::Pointer> {
     Ok(pointer)
 }
 
-fn emit(events: &[INPUT]) {
-    if !events.is_empty() {
-        unsafe {
-            SendInput(events, size_of::<INPUT>() as i32);
+#[derive(Debug)]
+pub struct InjectionError {
+    sent: u32,
+    expected: usize,
+    last_error: WIN32_ERROR,
+}
+
+impl fmt::Display for InjectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Windows 只接收了 {}/{} 个键鼠事件（错误码 {}）",
+            self.sent, self.expected, self.last_error.0
+        )
+    }
+}
+
+impl std::error::Error for InjectionError {}
+
+fn emit(events: &[INPUT]) -> Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    unsafe {
+        SetLastError(WIN32_ERROR(0));
+        let sent = SendInput(events, size_of::<INPUT>() as i32);
+        if sent as usize != events.len() {
+            return Err(InjectionError {
+                sent,
+                expected: events.len(),
+                last_error: GetLastError(),
+            }
+            .into());
         }
     }
+    Ok(())
 }
 
 fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32, dx: i32, dy: i32) -> INPUT {

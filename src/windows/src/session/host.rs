@@ -20,7 +20,8 @@ use crate::{
     auth::{CodeMode, Gate},
     platform::{
         audio,
-        input::{self, Injector},
+        desktop::{self, Desktop, Scope},
+        input::{InjectionError, Injector},
         video::{Capture, Encoder, MediaFoundation},
     },
     transport::{self, HANDSHAKE},
@@ -47,21 +48,30 @@ pub enum HostEvent {
         disconnect: Option<watch::Sender<bool>>,
     },
     Detail(String),
+    InputStatus(Option<String>),
+    NetworkCheck(transport::LoopbackCheck),
 }
 
 type Events = mpsc::UnboundedSender<HostEvent>;
 
-pub async fn host(
-    options: HostOptions,
+pub async fn host(options: HostOptions, events: Events, stop: watch::Receiver<bool>) -> Result<()> {
+    let identity = transport::Store::local()?.identity()?;
+    let gate = Gate::new(options.mode, &options.fixed_code);
+    run_host(options.port, identity, gate, Scope::User, events, stop).await
+}
+
+pub async fn run_host(
+    port: u16,
+    identity: transport::Identity,
+    gate: Gate,
+    scope: Scope,
     events: Events,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
-    let identity = transport::Store::local()?.identity()?;
     let endpoint = identity
-        .listen(SocketAddr::from((Ipv6Addr::UNSPECIFIED, options.port)))
-        .or_else(|_| identity.listen(SocketAddr::from((Ipv4Addr::UNSPECIFIED, options.port))))
+        .listen(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)))
+        .or_else(|_| identity.listen(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))))
         .context("无法监听所选 UDP 端口")?;
-    let gate = Gate::new(options.mode, &options.fixed_code);
     let _ = events.send(HostEvent::Ready {
         fingerprint: identity.pin.display(),
         code: gate.temporary().map(str::to_owned),
@@ -69,6 +79,20 @@ pub async fn host(
     let gate = Arc::new(Mutex::new(gate));
     let limit = Arc::new(Semaphore::new(32));
     let mut sessions = JoinSet::new();
+    if scope == Scope::Console {
+        let bound = endpoint.local_addr()?;
+        let events = events.clone();
+        let pin = identity.pin;
+        let mut stop = stop.clone();
+        sessions.spawn(async move {
+            tokio::select! {
+                _ = stop.changed() => {},
+                result = transport::check_loopback(bound, pin) => {
+                    let _ = events.send(HostEvent::NetworkCheck(result));
+                }
+            }
+        });
+    }
     while !*stop.borrow() {
         tokio::select! {
             _ = stop.changed() => break,
@@ -86,7 +110,7 @@ pub async fn host(
                 sessions.spawn(async move {
                     let _permit = permit;
                     if let Ok(Ok(peer)) = time::timeout(HANDSHAKE, incoming).await {
-                        if let Err(error) = serve(&peer, gate, &events, stop).await {
+                        if let Err(error) = serve(&peer, gate, scope, &events, stop).await {
                             eprintln!("host {}: {error:#}", peer.remote_address());
                         }
                         peer.close(0u32.into(), b"finished");
@@ -124,6 +148,7 @@ impl Drop for Admission {
 async fn serve(
     peer: &quinn::Connection,
     gate: Arc<Mutex<Gate>>,
+    scope: Scope,
     events: &Events,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -163,10 +188,11 @@ async fn serve(
         }
         let features: Vec<String> = FEATURES
             .iter()
+            .filter(|&&feature| scope == Scope::Console || feature != "desktop-transition")
             .filter(|feature| hello.features.iter().any(|offered| offered == **feature))
             .map(|feature| (*feature).to_owned())
             .collect();
-        let desktop = if input::desktop_available() {
+        let desktop = if desktop::available(scope) {
             pb::Desktop::Available
         } else {
             pb::Desktop::Unavailable
@@ -184,20 +210,13 @@ async fn serve(
         let auth = control.required().await?;
         ensure!(auth.kind == ControlType::Authenticate, "期望 Authenticate");
         let code = auth.decode::<pb::Authentication>()?.code;
-        let display = input::primary_display()
-            .ok()
-            .filter(|_| input::desktop_available());
+        let available = desktop::available(scope);
         let (disconnect, disconnected) = watch::channel(false);
         let result = {
             let mut guard = gate
                 .lock()
                 .map_err(|_| anyhow::anyhow!("主机认证状态不可用"))?;
-            let result = guard.admit(
-                &code,
-                peer.remote_address().ip(),
-                display.is_some(),
-                Instant::now(),
-            );
+            let result = guard.admit(&code, peer.remote_address().ip(), available, Instant::now());
             if result == pb::Result::Accepted {
                 let _ = events.send(HostEvent::Active {
                     connected: true,
@@ -228,7 +247,6 @@ async fn serve(
             send_stream,
             control,
             settings,
-            display.context("主显示器不可用")?,
             features,
             admitted,
             disconnected,
@@ -238,13 +256,13 @@ async fn serve(
         _ = stop.changed() => return Ok(()),
         ready = time::timeout(HANDSHAKE, negotiate) => ready??,
     };
-    let Some((mut stream, control, settings, display, features, _admitted, disconnected)) = active
-    else {
+    let Some((mut stream, control, settings, features, _admitted, disconnected)) = active else {
         return Ok(());
     };
-    let mut active = ActiveHost::new(peer, settings, display, &features, events.clone());
+    let mut active = ActiveHost::new(peer, scope, settings, &features, events.clone());
     let result = active.run(&mut stream, control, stop, disconnected).await;
     let unavailable = active.unavailable;
+    active.stop_capture().await;
     drop(active);
     if unavailable {
         let _ = send(
@@ -267,32 +285,65 @@ struct CaptureControl {
     key: u32,
     blocked: bool,
     followup: u32,
+    input_generation: Option<u32>,
+}
+
+#[derive(Default)]
+struct InputRecovery {
+    pending: VecDeque<pb::FrameRef>,
+}
+
+impl InputRecovery {
+    fn record(&mut self, frame: pb::FrameRef) {
+        const MAX_PENDING: usize = 16;
+        if self.pending.len() == MAX_PENDING {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(frame);
+    }
+
+    fn confirm(&mut self, ack: pb::FrameRef) -> bool {
+        if !self.pending.contains(&ack) {
+            return false;
+        }
+        self.reset();
+        true
+    }
+
+    fn reset(&mut self) {
+        self.pending.clear();
+    }
 }
 
 enum CaptureEvent {
+    Switching,
     Config(pb::VideoConfig, bool),
     Frame(Frame),
     Settings(pb::Settings, pb::Result),
     Failed(String),
+    InputStatus(Option<String>),
 }
 
 struct ActiveHost {
     peer: quinn::Connection,
-    injector: Injector,
+    input: mpsc::Sender<(u32, pb::Input)>,
+    pointer: watch::Sender<Option<(u32, pb::Pointer)>>,
     capture: watch::Sender<CaptureControl>,
     media: mpsc::Receiver<CaptureEvent>,
     worker: Option<thread::JoinHandle<()>>,
     _audio: Option<cpal::Stream>,
-    display: RECT,
     settings: pb::Settings,
     settings_request: u32,
     generation: u32,
     last_move: Instant,
     awaiting: Option<(pb::FrameRef, Instant)>,
+    input_recovery: InputRecovery,
     recovering: bool,
     fec: bool,
     text: bool,
     followup: bool,
+    transition_status: bool,
+    switching: bool,
     unavailable: bool,
     events: Events,
 }
@@ -300,8 +351,8 @@ struct ActiveHost {
 impl ActiveHost {
     fn new(
         peer: &quinn::Connection,
+        scope: Scope,
         settings: pb::Settings,
-        display: RECT,
         features: &[String],
         events: Events,
     ) -> Self {
@@ -312,36 +363,56 @@ impl ActiveHost {
             ..Default::default()
         });
         let (media, incoming) = mpsc::channel(4);
+        let (input, input_rx) = mpsc::channel(128);
+        let (pointer, pointer_rx) = watch::channel(None);
+        let has = |key: &str| features.iter().any(|value| value == key);
+        let text = has("text-input");
         let worker = thread::spawn(move || {
-            if let Err(error) = capture_desktop(display, settings, origin, commands, &media) {
+            if let Err(error) = capture_desktop(
+                scope,
+                settings,
+                origin,
+                commands,
+                &media,
+                DesktopInput {
+                    reliable: input_rx,
+                    pointer: pointer_rx,
+                    text,
+                },
+            ) {
                 let _ = media.blocking_send(CaptureEvent::Failed(format!("{error:#}")));
             }
         });
-        let audio = match audio::loopback(peer.clone(), origin) {
-            Ok(audio) => Some(audio),
+        let audio = match (scope == Scope::User)
+            .then(|| audio::loopback(peer.clone(), origin))
+            .transpose()
+        {
+            Ok(audio) => audio,
             Err(error) => {
                 let _ = events.send(HostEvent::Detail(format!("系统音频未启用 · {error}")));
                 None
             }
         };
-        let has = |key: &str| features.iter().any(|value| value == key);
         Self {
             peer: peer.clone(),
-            injector: Injector::new(display),
+            input,
+            pointer,
             capture,
             media: incoming,
             worker: Some(worker),
             _audio: audio,
-            display,
             settings,
             settings_request: 0,
             generation: 0,
             last_move: origin,
             awaiting: None,
+            input_recovery: InputRecovery::default(),
             recovering: true,
             fec: has("xor8"),
-            text: has("text-input"),
+            text,
             followup: has("recovery-followup"),
+            transition_status: has("desktop-transition"),
+            switching: false,
             unavailable: false,
             events,
         }
@@ -357,7 +428,6 @@ impl ActiveHost {
         let mut timer = time::interval(Duration::from_millis(75));
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut recovery = JoinSet::new();
-        let mut desktop_checked = Instant::now();
         while !*stop.borrow() && !*disconnect.borrow() {
             tokio::select! {
                 _ = stop.changed() => break,
@@ -367,7 +437,13 @@ impl ActiveHost {
                     match record.kind {
                         ControlType::Close => { record.decode::<pb::Empty>()?; break; },
                         ControlType::Ping => send(stream, ControlType::Pong, &record.decode::<pb::Clock>()?).await?,
-                        ControlType::Input => self.injector.receive(record.decode()?, self.text)?,
+                        ControlType::Input => {
+                            let input = record.decode::<pb::Input>()?;
+                            ensure!(input.event.is_some() && (self.text || !matches!(input.event, Some(pb::input::Event::Text(_)))), "无效输入事件");
+                            if let Some(generation) = self.capture.borrow().input_generation {
+                                self.input.try_send((generation, input)).context("主机输入队列已满")?;
+                            }
+                        }
                         ControlType::Settings => {
                             let requested = record.decode::<pb::Settings>()?;
                             let result = if !wire::valid_settings(requested) { Some(pb::Result::InvalidSettings) }
@@ -382,6 +458,13 @@ impl ActiveHost {
                         }
                         ControlType::KeyframeAck => {
                             let ack = record.decode::<pb::FrameRef>()?;
+                            // A delayed acknowledgment still confirms the same desktop for input.
+                            // Dependent video frames require the latest recovery acknowledgment.
+                            if self.input_recovery.confirm(ack) {
+                                self.capture.send_modify(|control| {
+                                    control.input_generation = Some(ack.generation);
+                                });
+                            }
                             if self.awaiting.is_some_and(|(reference, _)| reference == ack) {
                                 self.awaiting = None;
                                 self.recovering = false;
@@ -404,15 +487,35 @@ impl ActiveHost {
                         && let Some(pointer) = wire::read_pointer(packet)
                     {
                         self.last_move = Instant::now();
-                        self.injector.pointer(pointer);
+                        if let Some(generation) = self.capture.borrow().input_generation {
+                            self.pointer.send_replace(Some((generation, pointer)));
+                        }
                     }
                 }
                 event = self.media.recv() => match event {
+                    Some(CaptureEvent::Switching) => {
+                        self.recovering = true;
+                        self.awaiting = None;
+                        self.generation = 0;
+                        self.input_recovery.reset();
+                        recovery.abort_all();
+                        self.capture.send_modify(|control| { control.blocked = true; control.input_generation = None; });
+                        let _ = self.events.send(HostEvent::Detail("正在切换 Windows 桌面".into()));
+                        if self.transition_status && !self.switching {
+                            send(stream, ControlType::Status, &pb::Status { desktop: pb::Desktop::Unavailable as i32 }).await?;
+                        }
+                        self.switching = true;
+                    }
                     Some(CaptureEvent::Config(config, hardware)) => {
+                        if self.transition_status && self.switching {
+                            send(stream, ControlType::Status, &pb::Status { desktop: pb::Desktop::Available as i32 }).await?;
+                        }
+                        self.switching = false;
                         self.generation = config.generation;
                         self.recovering = true;
                         self.awaiting = None;
-                        self.capture.send_modify(|control| control.blocked = true);
+                        self.input_recovery.reset();
+                        self.capture.send_modify(|control| { control.blocked = true; control.input_generation = None; });
                         recovery.abort_all();
                         let label = if hardware { "H.264 硬件编码" } else { "H.264 软件编码" };
                         let _ = self.events.send(HostEvent::Detail(format!("{} × {} · {label}", config.width, config.height)));
@@ -427,6 +530,9 @@ impl ActiveHost {
                             let bytes = frame.bytes.len() as u64;
                             let timeout = Duration::from_millis(900 + bytes * 8000 / u64::from(self.settings.bitrate));
                             self.awaiting = Some((frame.reference, Instant::now() + timeout));
+                            if self.capture.borrow().input_generation.is_none() {
+                                self.input_recovery.record(frame.reference);
+                            }
                             let peer = self.peer.clone();
                             recovery.spawn(async move { (frame.reference, frame.send_recovery_with_timeout(&peer, timeout).await) });
                         } else if !self.recovering && !self.video_datagrams(&frame) {
@@ -444,6 +550,9 @@ impl ActiveHost {
                         let _ = self.events.send(HostEvent::Detail(error));
                         break;
                     }
+                    Some(CaptureEvent::InputStatus(error)) => {
+                        let _ = self.events.send(HostEvent::InputStatus(error));
+                    }
                     None => break,
                 },
                 result = recovery.join_next(), if !recovery.is_empty() => {
@@ -452,13 +561,6 @@ impl ActiveHost {
                     { self.request_keyframe(); }
                 }
                 _ = timer.tick() => {
-                    if desktop_checked.elapsed() >= Duration::from_millis(250) {
-                        desktop_checked = Instant::now();
-                        if !input::desktop_available() || input::primary_display().ok() != Some(self.display) {
-                            self.unavailable = true;
-                            break;
-                        }
-                    }
                     if self.awaiting.is_some_and(|(_, deadline)| Instant::now() >= deadline) {
                         recovery.abort_all();
                         self.request_keyframe();
@@ -505,32 +607,123 @@ impl ActiveHost {
             .and_then(|limit| frame.packetized_size(limit, self.fec))
             .is_some_and(|bytes| bytes + 4096 <= self.peer.datagram_send_buffer_space())
     }
+
+    async fn stop_capture(&mut self) {
+        self.capture.send_modify(|control| control.stop = true);
+        self.media.close();
+        if let Some(worker) = self.worker.take() {
+            let joined = tokio::task::spawn_blocking(move || worker.join());
+            let _ = time::timeout(Duration::from_millis(450), joined).await;
+        }
+    }
 }
 
 impl Drop for ActiveHost {
     fn drop(&mut self) {
         self.capture.send_modify(|control| control.stop = true);
         self.media.close();
-        if let Some(worker) = self.worker.take() {
-            // The thread owns Media Foundation and can finish driver calls after session teardown.
-            drop(worker);
-        }
     }
 }
 
+struct DesktopInput {
+    reliable: mpsc::Receiver<(u32, pb::Input)>,
+    pointer: watch::Receiver<Option<(u32, pb::Pointer)>>,
+    text: bool,
+}
+
 fn capture_desktop(
-    display: RECT,
-    mut settings: pb::Settings,
+    scope: Scope,
+    settings: pb::Settings,
     origin: Instant,
     commands: watch::Receiver<CaptureControl>,
     events: &mpsc::Sender<CaptureEvent>,
+    mut input: DesktopInput,
+) -> Result<()> {
+    let mut quality = CaptureQuality {
+        settings,
+        generation: 0,
+        update: None,
+    };
+    let mut unavailable_since = Instant::now();
+    let mut prefer_bitmap = false;
+    loop {
+        if commands.borrow().stop || events.is_closed() {
+            return Ok(());
+        }
+        let mut run_desktop = || {
+            let desktop = Desktop::open_for_capture(scope)?;
+            // DXGI, Media Foundation and SendInput belong to this desktop thread.
+            let _attached = (scope == Scope::Console)
+                .then(|| desktop.attach())
+                .transpose()?;
+            let display = desktop::display()?;
+            capture_attached(
+                scope,
+                &desktop,
+                display,
+                &mut quality,
+                origin,
+                &commands,
+                events,
+                &mut input,
+                &mut unavailable_since,
+                prefer_bitmap,
+            )
+        };
+        let result = if scope == Scope::Console {
+            // A transform or driver may create thread-owned windows. Windows
+            // requires a fresh thread to attach to another desktop in that case.
+            thread::scope(|thread| thread.spawn(run_desktop).join())
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Windows 桌面采集线程异常退出")))
+        } else {
+            run_desktop()
+        };
+        if commands.borrow().stop || events.is_closed() {
+            return Ok(());
+        }
+        if scope == Scope::User {
+            return result.and_then(|_| anyhow::bail!("当前 Windows 桌面不可用"));
+        }
+        if unavailable_since.elapsed() > Duration::from_secs(20) {
+            return result
+                .context("切换 Windows 桌面超时")
+                .and_then(|_| anyhow::bail!("切换 Windows 桌面超时"));
+        }
+        prefer_bitmap = result.is_err();
+        if prefer_bitmap {
+            let _ = events.try_send(CaptureEvent::Switching);
+        }
+        while input.reliable.try_recv().is_ok() {}
+        thread::sleep(Duration::from_millis(80));
+    }
+}
+
+struct CaptureQuality {
+    settings: pb::Settings,
+    generation: u32,
+    update: Option<u32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_attached(
+    scope: Scope,
+    desktop: &Desktop,
+    display: RECT,
+    quality: &mut CaptureQuality,
+    origin: Instant,
+    commands: &watch::Receiver<CaptureControl>,
+    events: &mpsc::Sender<CaptureEvent>,
+    input: &mut DesktopInput,
+    unavailable_since: &mut Instant,
+    prefer_bitmap: bool,
 ) -> Result<()> {
     let _mf = MediaFoundation::start()?;
-    let mut capture = Capture::new(display)?;
+    let mut capture = Capture::open_desktop_backend(display, desktop.secure(), prefer_bitmap)?;
     let (width, height) = (capture.width, capture.height);
-    let mut encoder = Encoder::new(width, height, settings)?;
+    let mut encoder = Encoder::new(width, height, quality.settings)?;
+    quality.generation = quality.generation.wrapping_add(1).max(1);
+    let mut injector = Injector::new(display);
     let mut pixels = vec![0; (width * height * 3 / 2) as usize];
-    let mut generation = 1u32;
     let mut sequence = 0u32;
     let mut configured = false;
     let mut ready = false;
@@ -539,26 +732,80 @@ fn capture_desktop(
     let mut request = 0;
     let mut followup_epoch = 0;
     let mut followup = 0u32;
-    let mut update = None;
     let mut next_input = Instant::now();
     let mut last_output = Instant::now();
     let mut waiting_key = false;
     let mut queue_lost = false;
     let mut deferred = VecDeque::with_capacity(4);
+    let mut checked_display = Instant::now();
+    let mut checked_desktop = Instant::now();
+    let first_frame_deadline = Instant::now() + Duration::from_secs(4);
+    let input_allowed = desktop.input_error().is_none();
+    let mut last_input_error = desktop.input_error().map(str::to_owned);
+    let _ = events.blocking_send(CaptureEvent::InputStatus(last_input_error.clone()));
+    let mut report_input = |result: Result<bool>| -> Result<()> {
+        let error = match result {
+            Ok(false) => return Ok(()),
+            Ok(true) => None,
+            Err(error) if error.is::<InjectionError>() => Some(error.to_string()),
+            Err(error) => return Err(error),
+        };
+        if error != last_input_error {
+            let _ = events.blocking_send(CaptureEvent::InputStatus(error.clone()));
+            last_input_error = error;
+        }
+        Ok(())
+    };
     loop {
         let command = *commands.borrow();
         if command.stop || events.is_closed() {
             return Ok(());
         }
-        if let Some((id, requested)) = command.update
-            && Some(id) != update
+        let pending_input =
+            !input.reliable.is_empty() || input.pointer.has_changed().unwrap_or(false);
+        if pending_input || checked_desktop.elapsed() >= Duration::from_millis(50) {
+            checked_desktop = Instant::now();
+            if !Desktop::open(scope).is_ok_and(|current| desktop.same(&current)) {
+                let _ = events.blocking_send(CaptureEvent::Switching);
+                return Ok(());
+            }
+        }
+        if checked_display.elapsed() >= Duration::from_millis(250) {
+            checked_display = Instant::now();
+            if desktop::display().ok() != Some(display) {
+                let _ = events.blocking_send(CaptureEvent::Switching);
+                return Ok(());
+            }
+        }
+        for _ in 0..32 {
+            let Ok((generation, event)) = input.reliable.try_recv() else {
+                break;
+            };
+            if input_allowed
+                && command.input_generation == Some(generation)
+                && generation == quality.generation
+            {
+                report_input(injector.receive(event, input.text))?;
+            }
+        }
+        if input.pointer.has_changed().unwrap_or(false)
+            && let Some((generation, position)) = *input.pointer.borrow_and_update()
+            && input_allowed
+            && command.input_generation == Some(generation)
+            && generation == quality.generation
         {
-            update = Some(id);
+            report_input(injector.pointer(position))?;
+        }
+        if let Some((id, requested)) = command.update
+            && Some(id) != quality.update
+        {
+            quality.update = Some(id);
             let result = match Encoder::new(width, height, requested) {
                 Ok(replacement) => {
+                    report_input(injector.release_all())?;
                     encoder = replacement;
-                    settings = requested;
-                    generation = generation.wrapping_add(1);
+                    quality.settings = requested;
+                    quality.generation = quality.generation.wrapping_add(1).max(1);
                     sequence = 0;
                     configured = false;
                     need_key = true;
@@ -571,7 +818,7 @@ fn capture_desktop(
                 Err(_) => pb::Result::InvalidSettings,
             };
             if events
-                .blocking_send(CaptureEvent::Settings(settings, result))
+                .blocking_send(CaptureEvent::Settings(quality.settings, result))
                 .is_err()
             {
                 return Ok(());
@@ -591,9 +838,10 @@ fn capture_desktop(
         }
         if waiting_key && last_output.elapsed() > Duration::from_secs(3) {
             ensure!(encoder.hardware, "H.264 编码器未生成关键帧");
-            encoder = Encoder::software(width, height, settings)?;
+            encoder = Encoder::software(width, height, quality.settings)?;
             if configured {
-                generation = generation.wrapping_add(1);
+                report_input(injector.release_all())?;
+                quality.generation = quality.generation.wrapping_add(1).max(1);
             }
             configured = false;
             need_key = true;
@@ -630,7 +878,7 @@ fn capture_desktop(
             }
             if !configured {
                 let config = pb::VideoConfig {
-                    generation,
+                    generation: quality.generation,
                     codec: pb::Codec::H264 as i32,
                     width,
                     height,
@@ -646,7 +894,7 @@ fn capture_desktop(
             }
             let frame = Frame {
                 reference: pb::FrameRef {
-                    generation,
+                    generation: quality.generation,
                     sequence,
                 },
                 pts: encoded.pts,
@@ -674,6 +922,13 @@ fn capture_desktop(
                 ready = true;
                 dirty = true;
             }
+            ensure!(
+                ready || Instant::now() < first_frame_deadline,
+                "Windows 桌面未返回首帧"
+            );
+            if ready {
+                *unavailable_since = Instant::now();
+            }
             let submit =
                 ready && (need_key || waiting_key || (!command.blocked && (dirty || followup > 0)));
             if submit && encoder.push(&pixels, origin.elapsed().as_micros() as u64, need_key)? {
@@ -683,12 +938,49 @@ fn capture_desktop(
                 need_key = false;
                 dirty = false;
                 followup = followup.saturating_sub(1);
-                let period = Duration::from_nanos(1_000_000_000 / u64::from(settings.fps));
+                let fps = if capture.uses_bitmap() {
+                    quality.settings.fps.min(20)
+                } else {
+                    quality.settings.fps
+                };
+                let period = Duration::from_nanos(1_000_000_000 / u64::from(fps));
                 next_input = (next_input + period).max(now + period / 2);
             } else if !submit {
                 next_input = now + Duration::from_millis(4);
             }
         }
         thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delayed_recovery_ack_enables_input_only_for_its_desktop() {
+        let mut recovery = InputRecovery::default();
+        let first = pb::FrameRef {
+            generation: 1,
+            sequence: 0,
+        };
+        let retry = pb::FrameRef {
+            generation: 1,
+            sequence: 4,
+        };
+        recovery.record(first);
+        recovery.record(retry);
+        assert!(recovery.confirm(first));
+        assert!(!recovery.confirm(retry));
+
+        recovery.record(retry);
+        recovery.reset();
+        let current = pb::FrameRef {
+            generation: 2,
+            sequence: 0,
+        };
+        recovery.record(current);
+        assert!(!recovery.confirm(retry));
+        assert!(recovery.confirm(current));
     }
 }

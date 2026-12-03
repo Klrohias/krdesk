@@ -11,10 +11,16 @@ use crate::wire::{
     pb::{self, ControlType},
 };
 
+pub use host::run_host;
 pub use host::{HostEvent, HostOptions, host};
 pub use viewer::{ViewCommand, ViewEvent, ViewerOptions, viewer};
 
-const FEATURES: [&str; 3] = ["xor8", "text-input", "recovery-followup"];
+const FEATURES: [&str; 4] = [
+    "xor8",
+    "text-input",
+    "recovery-followup",
+    "desktop-transition",
+];
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
 
 async fn send(

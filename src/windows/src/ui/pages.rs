@@ -415,7 +415,7 @@ impl Desk {
     }
 
     fn remote_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let running = self.host.is_some();
+        let running = self.host_settings_locked();
         div()
             .flex()
             .gap_4()
@@ -427,6 +427,7 @@ impl Desk {
                     .flex()
                     .flex_col()
                     .gap_4()
+                    .child(self.host_mode_settings(cx))
                     .child(
                         section("本机接入")
                             .child(
@@ -458,7 +459,7 @@ impl Desk {
                             )
                             .child(
                                 Switch::new("startup")
-                                    .label("登录时启动")
+                                    .label("登录时启动应用")
                                     .checked(self.startup)
                                     .on_click(cx.listener(|this, enabled: &bool, _, cx| {
                                         match preferences::set_startup(*enabled) {
@@ -479,11 +480,6 @@ impl Desk {
                                         cx.notify();
                                     })),
                             ),
-                    )
-                    .child(
-                        section("Windows 桌面")
-                            .child(note("当前版本支持已登录且解锁的主显示器。", MUTED))
-                            .child(note("锁屏或切换到 UAC 安全桌面时，会话会结束。", MUTED)),
                     ),
             )
             .child(
@@ -566,6 +562,61 @@ impl Desk {
                             ),
                     ),
             )
+    }
+
+    fn host_mode_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        section("接入模式")
+            .child(self.host_mode_picker(cx))
+            .when(
+                self.preferences.host_mode == HostMode::Service && self.service.installed(),
+                |panel| {
+                    panel.child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                Button::new("update-windows-service")
+                                    .label("更新服务程序")
+                                    .disabled(self.host_settings_locked())
+                                    .on_click(cx.listener(|desk, _, _, cx| {
+                                        desk.maintain_service(false, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("remove-windows-service")
+                                    .label("卸载服务")
+                                    .disabled(self.host_settings_locked())
+                                    .on_click(cx.listener(|desk, _, _, cx| {
+                                        desk.maintain_service(true, cx)
+                                    })),
+                            ),
+                    )
+                },
+            )
+            .when(!self.host_status.is_empty(), |panel| {
+                panel.child(note(self.host_status.clone(), ALERT))
+            })
+    }
+
+    pub(super) fn host_mode_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div().flex().gap_2().children(
+            [
+                (HostMode::Normal, "普通模式"),
+                (HostMode::Service, "服务模式"),
+            ]
+            .into_iter()
+            .map(|(mode, title)| {
+                let button = Button::new(title).label(title).disabled(self.service_busy);
+                let button = if self.preferences.host_mode == mode {
+                    button.primary()
+                } else {
+                    button
+                };
+                button.on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_host_mode(mode, cx);
+                }))
+            }),
+        )
     }
 
     fn advanced_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -776,7 +827,7 @@ impl Desk {
     }
 
     pub(super) fn save_fixed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.host.is_some() {
+        if self.host_settings_locked() {
             return;
         }
         let code = self.fixed_code.read(cx).value();

@@ -11,6 +11,7 @@ bytes = "1"
 prost = "0.14"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rand = "0.8"
+ring = "0.17"
 raw-window-handle = "0.6"
 rcgen = { version = "0.14", features = ["pem"] }
 reqwest = { package = "zed-reqwest", version = "0.12.15-zed", default-features = false, features = ["json", "rustls-tls-native-roots"] }
@@ -22,7 +23,7 @@ socket2 = "0.6"
 subtle = "2.6"
 tempfile = "3"
 time = { version = "0.3", features = ["formatting", "local-offset", "parsing", "serde"] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 url = "2"
 x509-parser = "0.18"
@@ -36,9 +37,11 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi",
     "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Ole",
-    "Win32_Security_Credentials",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_Security_Credentials", "Win32_Security_Authorization", "Win32_Storage_FileSystem",
     "Win32_System_Variant", "Win32_System_StationsAndDesktops", "Win32_System_Threading",
-    "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+    "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Services",
+    "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ] }
 windows-registry = "0.5"
 yuv = "0.8"
