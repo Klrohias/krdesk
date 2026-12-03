@@ -3,6 +3,7 @@
 mod auth;
 mod cloud;
 mod preferences;
+mod service;
 mod transport;
 mod wire;
 
@@ -11,5 +12,8 @@ mod session;
 mod ui;
 
 fn main() {
+    if service::dispatch() {
+        return;
+    }
     ui::run();
 }

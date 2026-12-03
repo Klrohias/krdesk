@@ -48,6 +48,7 @@ pub enum ViewEvent {
         message: String,
     },
     Detail(String),
+    DesktopSwitching(bool),
 }
 
 pub enum ViewCommand {
@@ -92,7 +93,9 @@ pub async fn viewer(
             store.remember(&options.host, options.port, pin)?;
         }
         let (stream, control, features, settings) =
-            time::timeout(HANDSHAKE, authenticate(&peer.connection, &options)).await??;
+            time::timeout(HANDSHAKE, authenticate(&peer.connection, &options))
+                .await
+                .context("UDP/QUIC 握手已完成，但主机未及时回应接入验证")??;
         Ok::<_, anyhow::Error>(Some((peer, stream, control, features, settings)))
     };
     let ready = tokio::select! { _ = stop.changed() => return Ok(()), result = connect => result? };
@@ -104,7 +107,13 @@ pub async fn viewer(
         text: has("text-input"),
         settings,
     });
-    let mut view = ActiveViewer::new(peer.connection.clone(), events, images, has("xor8"));
+    let mut view = ActiveViewer::new(
+        peer.connection.clone(),
+        events,
+        images,
+        has("xor8"),
+        has("desktop-transition"),
+    );
     let result = view
         .run(&mut stream, control, commands, pointer, stop)
         .await;
@@ -183,6 +192,7 @@ enum DecodeCommand {
 
 enum DecodeEvent {
     Accepted(pb::FrameRef),
+    Presented(u32),
     InvalidFrame(u32),
     Failed(String),
 }
@@ -195,11 +205,13 @@ fn decode_worker(
     let _mf = MediaFoundation::start()?;
     let mut decoder = None;
     let mut config = None;
+    let mut presented = false;
     while let Some(command) = commands.blocking_recv() {
         match command {
             DecodeCommand::Configure(video) => {
                 decoder = Some(Decoder::new(video.clone())?);
                 config = Some(video);
+                presented = false;
                 images.send_replace(None);
             }
             DecodeCommand::Frame { frame, reliable } => {
@@ -224,6 +236,17 @@ fn decode_worker(
                             let rendered =
                                 Arc::new(RenderImage::new([image::Frame::new(image)].to_vec()));
                             images.send_replace(Some(rendered));
+                            if !presented {
+                                presented = true;
+                                if events
+                                    .blocking_send(DecodeEvent::Presented(
+                                        frame.reference.generation,
+                                    ))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
                         }
                     }
                     Err(error) => {
@@ -282,6 +305,9 @@ struct ActiveViewer {
     clock: Option<Clock>,
     last_video: Instant,
     stalled: bool,
+    transitions: bool,
+    desktop_paused: bool,
+    resume_generation: Option<u32>,
 }
 
 impl ActiveViewer {
@@ -290,6 +316,7 @@ impl ActiveViewer {
         events: Events,
         images: watch::Sender<Option<Arc<RenderImage>>>,
         fec: bool,
+        transitions: bool,
     ) -> Self {
         let (decode, outgoing) = mpsc::channel(4);
         let (incoming, decoded) = mpsc::channel(8);
@@ -320,6 +347,9 @@ impl ActiveViewer {
             clock: None,
             last_video: now,
             stalled: false,
+            transitions,
+            desktop_paused: false,
+            resume_generation: None,
         }
     }
 
@@ -341,12 +371,13 @@ impl ActiveViewer {
             tokio::select! {
                 _ = stop.changed() => break,
                 changed = pointer.changed() => {
-                    if changed.is_ok() && let Some(pointer) = *pointer.borrow_and_update() {
+                    if changed.is_ok() && let Some(pointer) = *pointer.borrow_and_update() && !self.desktop_paused {
                         let _ = self.peer.send_datagram(wire::pointer_packet(pointer));
                     }
                 }
                 command = commands.recv() => match command {
-                    Some(ViewCommand::Input(input)) => send(stream, ControlType::Input, &input).await?,
+                    Some(ViewCommand::Input(input)) if !self.desktop_paused => send(stream, ControlType::Input, &input).await?,
+                    Some(ViewCommand::Input(_)) => {},
                     Some(ViewCommand::Settings(settings)) => send(stream, ControlType::Settings, &settings).await?,
                     Some(ViewCommand::Mute(muted)) => self.muted = muted,
                     None => break,
@@ -363,7 +394,15 @@ impl ActiveViewer {
                         }
                         ControlType::Status => {
                             let status = record.decode::<pb::Status>()?;
-                            ensure!(status.desktop() == pb::Desktop::Available, "主机桌面不可用，会话已结束");
+                            if status.desktop() == pb::Desktop::Unavailable && self.transitions {
+                                self.desktop_paused = true;
+                                self.resume_generation = None;
+                                self.need_keyframe();
+                                self.recovery = None;
+                                let _ = self.events.send(ViewEvent::DesktopSwitching(true));
+                            } else {
+                                ensure!(status.desktop() == pb::Desktop::Available, "主机桌面不可用，会话已结束");
+                            }
                         }
                         ControlType::Pong => {
                             if record.decode::<pb::Clock>()?.sequence == sequence {
@@ -391,6 +430,20 @@ impl ActiveViewer {
                             send(stream, ControlType::KeyframeAck, &reference).await?;
                         }
                     }
+                    Some(DecodeEvent::Presented(generation)) if self.resume_generation == Some(generation) && !self.waiting => {
+                        self.desktop_paused = false;
+                        self.resume_generation = None;
+                        pointer.borrow_and_update();
+                        while let Ok(command) = commands.try_recv() {
+                            match command {
+                                ViewCommand::Input(_) => {},
+                                ViewCommand::Settings(settings) => send(stream, ControlType::Settings, &settings).await?,
+                                ViewCommand::Mute(muted) => self.muted = muted,
+                            }
+                        }
+                        let _ = self.events.send(ViewEvent::DesktopSwitching(false));
+                    }
+                    Some(DecodeEvent::Presented(_)) => {},
                     Some(DecodeEvent::InvalidFrame(generation)) if generation == self.generation => self.need_keyframe(),
                     Some(DecodeEvent::InvalidFrame(_)) => {},
                     Some(DecodeEvent::Failed(error)) => bail!("{error}"),
@@ -421,6 +474,9 @@ impl ActiveViewer {
             "主机发送了无效视频配置版本"
         );
         self.generation = config.generation;
+        if self.desktop_paused {
+            self.resume_generation = Some(config.generation);
+        }
         self.need_keyframe();
         self.last_submitted = None;
         self.stalled = false;

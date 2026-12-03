@@ -12,7 +12,7 @@ cargo run --release --locked
 cargo test --locked
 ```
 
-To package the release from the repository root, run `pwsh -File src/windows/publish.ps1`. The script writes `dist/krdesk-windows-rust-x64.zip`; extract it and run `krdesk.exe`. Cargo generates the control messages from `src/protocol/control.proto` and statically builds libopus. The Microsoft Visual C++ x64 Redistributable may be needed on another computer.
+To package the release from the repository root, run `pwsh -File src/windows/publish.ps1`. Extract `krdesk.exe` from `dist/krdesk-windows-rust-x64.zip` and run it. Cargo generates the control messages from `src/protocol/control.proto` and statically builds libopus. The Microsoft Visual C++ x64 Redistributable may be needed on another computer.
 
 ## Connect
 
@@ -21,6 +21,18 @@ To package the release from the repository root, run `pwsh -File src/windows/pub
 3. Click the video to focus remote keyboard input. Use **发送文字** for local IME entry when negotiated. The viewer can send pointer movement, clicks, dragging, scrolling and HID key events, mute the remote audio, switch to fullscreen, and change between 30 and 60 fps and 0.5–50 Mbps while connected.
 
 The host accepts one viewer at a time. The eight-digit temporary access code rotates after acceptance. The fixed code is saved in Windows Credential Manager. Closing the main window while hosting hides it in the notification area. The tray menu can reopen the window, stop accepting connections, disconnect the current viewer, or quit. **登录时启动** registers the current executable for the signed-in user. Select **开启接入** to begin hosting after the application starts.
+
+## Windows service mode
+
+**普通模式** runs the host in the signed-in user's app. **服务模式** runs it in the `KRDeskHost` Windows service, which starts a worker in the active physical console session when access is enabled. The service remembers whether access is enabled across reboots and keeps accepting connections when the app is closed. It is designed for the console sign-in screen, lock screen and UAC secure desktop. The current implementation targets the physical console and its primary display. Windows policies requiring Ctrl+Alt+Del still need the local secure attention sequence. Service-mode sessions carry video and input. Normal mode also carries system audio.
+
+1. Choose **普通模式** or **服务模式** under **远程协助 → 允许控制本机** or **设置 → 远程设置**. On the first switch to service mode, approve the Windows administrator prompt. Both modes use the settings under **远程设置**, including the UDP port and temporary or fixed access-code policy. The service inherits the app's device key and stores only a salted verifier for a fixed access code in its protected directory.
+2. Use the same **开启接入**, **关闭接入** and **断开当前会话** buttons in either mode. The Windows account that initiated installation can control the service through its local management channel without another administrator prompt. Switching modes moves the listener if access is already enabled. The viewer reconnects after the switch, and the newly started listener issues a fresh temporary access code when applicable.
+3. **更新服务程序** installs the currently running krdesk executable as the service binary. **卸载服务** removes the SCM entry and saved service configuration. Both actions require Windows administrator confirmation. Upgrading from a service version with a separate device key adopts the current app's fingerprint. Viewers with the old service fingerprint should verify the new one before connecting again.
+
+When access is enabled, the service manages an inbound Windows Firewall rule for the selected UDP port and `%ProgramFiles%\KRDeskHost\krdesk.exe`. The rule applies to the Windows network profiles, including Public. Closing access, stopping the service or uninstalling removes the service's rule. Windows policy errors appear in the host card. The local listener test also checks raw UDP on a loopback-only ephemeral port when QUIC fails, so the UI can distinguish a general loopback failure from a failure reaching the configured QUIC listener.
+
+Windows recreates capture on desktop switches and starts a new video generation. Current Windows viewers suspend capture display and input during the transition. A desktop unavailable for more than 20 seconds ends the session. UAC prompts and sign-in still use the normal Windows UI and Windows account credentials.
 
 **设备列表 → 最近连接** keeps the latest 30 successfully authenticated direct connections. Choose **连接** to fill in that device's endpoint and enter its current access code. The history, device key and confirmed fingerprints persist under `%LOCALAPPDATA%\com.klrotech.krdesk\rust`.
 
@@ -34,8 +46,10 @@ Cloud records provide account-level device management. Remote sessions still con
 
 DXGI Desktop Duplication captures the primary display. Media Foundation tries an H.264 hardware encoder first, then uses the Windows software encoder if hardware initialization fails or stalls before a keyframe. The current path reads back a staging texture, converts BGRA/NV12 with SIMD, and uploads decoded frames through GPUI. Bounded queues limit lag. The viewer retains the latest decoded frame, and the host uses reliable recovery streams for keyframes after loss. Actual frame rate and capture-to-display latency depend on the GPU, display, driver and network. The 60 fps setting is a target.
 
-WASAPI captures the default audio output. Opus packets use 48 kHz stereo at 10 ms per packet. A small playout buffer handles reordering and isolated loss. Capture and keyboard injection are scoped to the signed-in desktop. Locking Windows or switching to the UAC secure desktop ends the session. Reconnect after returning to the normal desktop. To interact with an elevated app on the normal desktop, start the host at the matching integrity level before connecting.
+WASAPI captures the default audio output in normal mode. Opus packets use 48 kHz stereo at 10 ms per packet. A small playout buffer handles reordering and isolated loss. In normal mode, locking Windows or switching to the UAC secure desktop ends the session. In service mode, DXGI is attempted first on secure desktops. GDI provides a fallback capped at 20 fps when the secure desktop cannot be duplicated.
 
 ## Verify
 
 `cargo test --locked` covers wire fixtures, XOR recovery, access-code rotation and limits, pinned QUIC over in-memory datagrams, a Media Foundation H.264 round trip, recent-device persistence, and the cloud API lifecycle against a local HTTP fixture. Run `cargo test --locked windows_dual_stack_udp -- --ignored` for the native socket check and `cargo test --locked desktop_capture_encodes_primary_display -- --ignored` for the display capture check. On machines attached to a display, verify Windows-to-Windows and Windows-to-macOS connections in both directions. Check a moving desktop at both frame-rate settings, keyboard and mouse, an IME text commit, audio, a live quality change, and disconnection on lock. For performance measurements, record delivered fps, capture-to-display latency and encoder mode on the target hardware.
+
+On an admin-controlled Windows test machine, verify install, restart, reconnect before sign-in, lock/unlock during an established session, a UAC prompt with secure desktop enabled, and returning to the ordinary desktop. Verify stopping the service terminates the console worker and makes the UDP port available for normal mode. Test these flows from a second machine. Service supervisor errors are recorded in `%ProgramFiles%\KRDeskHost\service-error.txt` for local administrators.

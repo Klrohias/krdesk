@@ -1,7 +1,7 @@
 use std::{
     fs,
     io::{ErrorKind, Write},
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -74,6 +74,10 @@ impl Pin {
 pub struct Store(PathBuf);
 
 impl Store {
+    pub fn at(directory: PathBuf) -> Self {
+        Self(directory)
+    }
+
     pub fn local() -> Result<Self> {
         Ok(Self(
             PathBuf::from(std::env::var_os("LOCALAPPDATA").context("无法找到本地应用数据目录")?)
@@ -120,6 +124,10 @@ impl Store {
     }
 
     pub fn identity(&self) -> Result<Identity> {
+        Identity::new(self.identity_key()?)
+    }
+
+    pub fn identity_key(&self) -> Result<Vec<u8>> {
         fs::create_dir_all(&self.0)?;
         let path = self.0.join("host-p256.pk8");
         let private = match fs::read(&path) {
@@ -135,7 +143,7 @@ impl Store {
             }
             Err(error) => return Err(error.into()),
         };
-        Identity::new(private)
+        Ok(private)
     }
 }
 
@@ -158,7 +166,7 @@ pub struct Identity {
 }
 
 impl Identity {
-    fn new(private: Vec<u8>) -> Result<Self> {
+    pub fn new(private: Vec<u8>) -> Result<Self> {
         let private = PrivatePkcs8KeyDer::from(private);
         let key =
             rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&private, &rcgen::PKCS_ECDSA_P256_SHA256)?;
@@ -310,10 +318,72 @@ pub async fn dial(host: &str, port: u16, pin: Option<Pin>) -> Result<Peer> {
                 }
                 error = failure;
             }
-            Err(failure) => error = anyhow!("连接 {addr} 超时: {failure}"),
+            Err(_) => error = anyhow!("与 {addr} 的 UDP/QUIC 握手超时"),
         }
     }
     Err(error)
+}
+
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LoopbackCheck {
+    pub port: u16,
+    pub ipv4: bool,
+    pub ipv6: Option<bool>,
+    #[serde(default)]
+    pub raw_ipv4: Option<bool>,
+    #[serde(default)]
+    pub raw_ipv6: Option<bool>,
+}
+
+pub async fn check_loopback(bound: SocketAddr, pin: Pin) -> LoopbackCheck {
+    let port = bound.port();
+    let ((ipv4, raw_ipv4), ipv6) =
+        tokio::join!(check_family(Ipv4Addr::LOCALHOST.into(), port, pin), async {
+            if bound.is_ipv6() {
+                Some(check_family(Ipv6Addr::LOCALHOST.into(), port, pin).await)
+            } else {
+                None
+            }
+        });
+    LoopbackCheck {
+        port,
+        ipv4,
+        ipv6: ipv6.map(|(quic, _)| quic),
+        raw_ipv4,
+        raw_ipv6: ipv6.and_then(|(_, raw)| raw),
+    }
+}
+
+async fn check_family(ip: IpAddr, port: u16, pin: Pin) -> (bool, Option<bool>) {
+    if dial(&ip.to_string(), port, Some(pin)).await.is_ok() {
+        return (true, None);
+    }
+    let echo = tokio::time::timeout(Duration::from_secs(1), raw_udp_loopback(ip))
+        .await
+        .is_ok_and(|result| result.is_ok());
+    (false, Some(echo))
+}
+
+async fn raw_udp_loopback(ip: IpAddr) -> Result<()> {
+    let receiver = tokio::net::UdpSocket::bind((ip, 0)).await?;
+    let sender = tokio::net::UdpSocket::bind((ip, 0)).await?;
+    let receiver_address = receiver.local_addr()?;
+    let sender_address = sender.local_addr()?;
+    let probe = b"krdesk-udp-check";
+    let mut buffer = [0; 32];
+    sender.send_to(probe, receiver_address).await?;
+    let (len, origin) = receiver.recv_from(&mut buffer).await?;
+    ensure!(
+        origin == sender_address && &buffer[..len] == probe,
+        "UDP 回环探测数据不匹配"
+    );
+    receiver.send_to(probe, sender_address).await?;
+    let (len, origin) = sender.recv_from(&mut buffer).await?;
+    ensure!(
+        origin == receiver_address && &buffer[..len] == probe,
+        "UDP 回环应答不匹配"
+    );
+    Ok(())
 }
 
 fn client_config(pin: Option<Pin>) -> Result<quinn::ClientConfig> {

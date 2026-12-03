@@ -72,6 +72,7 @@ impl RecentDevice {
 #[derive(Deserialize, Serialize)]
 #[serde(default)]
 pub struct Preferences {
+    pub host_mode: HostMode,
     pub host_port: u16,
     pub code_mode: CodeMode,
     pub bitrate: u32,
@@ -82,10 +83,19 @@ pub struct Preferences {
     pub recent: Vec<RecentDevice>,
 }
 
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HostMode {
+    #[default]
+    Normal,
+    Service,
+}
+
 impl Default for Preferences {
     fn default() -> Self {
         let quality = default_settings();
         Self {
+            host_mode: HostMode::Normal,
             host_port: DEFAULT_PORT,
             code_mode: CodeMode::Temporary,
             bitrate: quality.bitrate,
