@@ -3,18 +3,27 @@ import Observation
 
 @MainActor @Observable
 final class CloudModel {
+    private struct DeviceSnapshot: Codable {
+        let username: String
+        let devices: [CloudDevice]
+    }
+
     private(set) var enabled: Bool
     private(set) var address: String
     private(set) var session: CloudSession?
-    private(set) var devices: [CloudDevice] = []
     private(set) var loading = false
     private(set) var error: String?
+    private var deviceList: [CloudDevice]?
+    private var refreshingDevices = false
 
     @ObservationIgnored private let defaults = UserDefaults.standard
     @ObservationIgnored private var request: Task<Void, Never>?
     private let installation: UUID
 
     var available: Bool { enabled && endpoint != nil }
+    var isMutating: Bool { loading && !refreshingDevices }
+    var devices: [CloudDevice] { deviceList ?? [] }
+    var hasDeviceList: Bool { deviceList != nil }
     var localDevice: CloudDevice? { devices.first { $0.installationId == installation } }
     var signaling: CloudSignaling? {
         guard available, let endpoint, let session, let expiration = session.expiration, expiration > .now else { return nil }
@@ -49,18 +58,19 @@ final class CloudModel {
         request?.cancel()
         request = nil
         loading = false
+        refreshingDevices = false
         session = nil
-        devices = []
+        deviceList = nil
         error = nil
         guard available, let endpoint else { return }
         do {
             guard let data = try SecretStore.read(key(for: endpoint)) else { return }
             let saved = try JSONDecoder().decode(CloudSession.self, from: data)
             if let expiration = saved.expiration, expiration > .now {
-                session = saved
+                activate(saved, endpoint: endpoint)
                 refresh()
             } else {
-                try SecretStore.remove(key(for: endpoint))
+                try clearSession(endpoint: endpoint)
             }
         } catch {
             self.error = error.localizedDescription
@@ -79,14 +89,14 @@ final class CloudModel {
             try await api.register(installation: self.installation, name: name.isEmpty ? "Mac" : name, token: signedIn.accessToken)
             try Task.checkCancellation()
             try SecretStore.write(JSONEncoder().encode(signedIn), account: self.key(for: api.base))
-            self.session = signedIn
-            try await self.loadDevices(api, token: signedIn.accessToken)
+            self.activate(signedIn, endpoint: api.base)
+            try await self.loadDevices(api, session: signedIn)
         }
     }
 
     func refresh() {
         guard let session else { return }
-        perform { api in try await self.loadDevices(api, token: session.accessToken) }
+        perform(refreshingDevices: true) { api in try await self.loadDevices(api, session: session) }
     }
 
     func logout() {
@@ -94,7 +104,9 @@ final class CloudModel {
         perform { api in
             try await api.unregister(installation: self.installation, token: session.accessToken)
             try Task.checkCancellation()
-            self.devices.removeAll { $0.installationId == self.installation }
+            if let devices = self.deviceList {
+                self.updateDevices(devices.filter { $0.installationId != self.installation }, endpoint: api.base, session: session)
+            }
             try await api.logout(token: session.accessToken)
             try Task.checkCancellation()
             try self.clearSession(endpoint: api.base)
@@ -106,34 +118,73 @@ final class CloudModel {
         perform { api in
             let updated = try await api.rename(device: device.id, name: name, token: session.accessToken)
             try Task.checkCancellation()
-            if let index = self.devices.firstIndex(where: { $0.id == updated.id }) {
-                self.devices[index] = updated
+            if var devices = self.deviceList, let index = devices.firstIndex(where: { $0.id == updated.id }) {
+                devices[index] = updated
+                self.updateDevices(devices, endpoint: api.base, session: session)
             }
         }
     }
 
-    private func loadDevices(_ api: CloudAPI, token: String) async throws {
-        let result = try await api.devices(token: token)
+    func delete(_ device: CloudDevice) {
+        guard let session else { return }
+        perform { api in
+            try await api.delete(device: device.id, token: session.accessToken)
+            try Task.checkCancellation()
+            if let devices = self.deviceList {
+                self.updateDevices(devices.filter { $0.id != device.id }, endpoint: api.base, session: session)
+            }
+        }
+    }
+
+    private func activate(_ session: CloudSession, endpoint: URL) {
+        self.session = session
+        guard let data = defaults.data(forKey: devicesKey(for: endpoint)),
+              let snapshot = try? JSONDecoder().decode(DeviceSnapshot.self, from: data),
+              snapshot.username == session.account.username else { return }
+        deviceList = snapshot.devices.map(\.registration)
+    }
+
+    private func loadDevices(_ api: CloudAPI, session: CloudSession) async throws {
+        let result = try await api.devices(token: session.accessToken)
         try Task.checkCancellation()
-        devices = result
+        updateDevices(result, endpoint: api.base, session: session)
+    }
+
+    private func updateDevices(_ devices: [CloudDevice], endpoint: URL, session: CloudSession) {
+        let registrations = devices.map(\.registration)
+        let previousRegistrations = deviceList?.map(\.registration)
+        if deviceList != devices { deviceList = devices }
+        guard previousRegistrations != registrations else { return }
+        let snapshot = DeviceSnapshot(username: session.account.username, devices: registrations)
+        if let data = try? JSONEncoder().encode(snapshot) {
+            defaults.set(data, forKey: devicesKey(for: endpoint))
+        }
     }
 
     private func clearSession(endpoint: URL) throws {
         session = nil
-        devices = []
+        deviceList = nil
+        defaults.removeObject(forKey: devicesKey(for: endpoint))
         try SecretStore.remove(key(for: endpoint))
     }
 
     private func key(for endpoint: URL) -> String { "cloud-session-v1:\(endpoint.absoluteString)" }
+    private func devicesKey(for endpoint: URL) -> String { "cloud-devices-v1:\(endpoint.absoluteString)" }
 
-    private func perform(_ operation: @escaping @MainActor (CloudAPI) async throws -> Void) {
-        guard available, let endpoint, !loading else { return }
+    private func perform(refreshingDevices: Bool = false, _ operation: @escaping @MainActor (CloudAPI) async throws -> Void) {
+        guard available, let endpoint else { return }
+        if loading {
+            guard self.refreshingDevices, !refreshingDevices else { return }
+            request?.cancel()
+        }
+        self.refreshingDevices = refreshingDevices
         loading = true
         error = nil
         request = Task {
             defer {
                 if !Task.isCancelled {
                     loading = false
+                    self.refreshingDevices = false
                     request = nil
                 }
             }

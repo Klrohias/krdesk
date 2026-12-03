@@ -13,7 +13,6 @@ struct SettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
-            Text("设置").font(.system(size: 30, weight: .bold)).accessibilityAddTraits(.isHeader)
             Picker("设置类别", selection: $advanced) {
                 Text("远程设置").tag(false)
                 Text("高级设置").tag(true)

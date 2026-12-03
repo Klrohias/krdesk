@@ -2,30 +2,18 @@ import SwiftUI
 
 struct RecentDevicesView: View {
     let client: ClientController
-    let cloud: CloudModel
-    let cloudConnections: CloudConnections
     let prepareConnection: (Target) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            Text("设备列表")
-                .font(.system(size: 30, weight: .bold))
-                .accessibilityAddTraits(.isHeader)
-
-            if cloud.available, cloud.session != nil {
-                CloudDevicesView(cloud: cloud, connections: cloudConnections, client: client)
-            }
-
-            DeskCard(title: "最近连接", icon: "clock.arrow.circlepath") {
-                if client.recentDevices.isEmpty {
-                    Text("成功发起远程连接后，设备会显示在这里。")
-                        .foregroundStyle(.secondary)
-                } else {
-                    VStack(spacing: 0) {
-                        ForEach(client.recentDevices) { device in
-                            if device.id != client.recentDevices.first?.id { Divider() }
-                            deviceRow(device)
-                        }
+        DeskCard(title: "最近连接", icon: "clock.arrow.circlepath") {
+            if client.recentDevices.isEmpty {
+                Text("成功发起远程连接后，设备会显示在这里。")
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(client.recentDevices) { device in
+                        if device.id != client.recentDevices.first?.id { Divider() }
+                        deviceRow(device)
                     }
                 }
             }

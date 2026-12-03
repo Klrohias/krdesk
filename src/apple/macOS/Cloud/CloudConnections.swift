@@ -7,6 +7,7 @@ import Observation
 final class CloudConnections {
     private(set) var hosting = UserDefaults.standard.bool(forKey: "cloud.hosting")
     private(set) var connecting = false
+    private(set) var viewerDeviceID: UUID?
     private(set) var viewerError: String?
     private(set) var hostError: String?
     private let cloud: CloudModel
@@ -61,6 +62,7 @@ final class CloudConnections {
         guard let api = cloud.signaling, device.canConnect, cloud.localDevice?.id != device.id,
               !connecting, !client.connecting, !client.canShowViewer else { return }
         connecting = true
+        viewerDeviceID = device.id
         viewerError = nil
         let generation = UUID()
         self.generation = generation

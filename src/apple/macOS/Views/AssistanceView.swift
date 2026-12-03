@@ -2,20 +2,29 @@ import AppKit
 import SwiftUI
 
 struct AssistanceView: View {
+    static let connectionFormID = "direct-connection-form"
+
     let host: HostController
     let client: ClientController
-    @Binding var focusConnectionCode: Bool
     let openSettings: () -> Void
+    let revealConnectionForm: () -> Void
+    @State private var focusConnectionCode = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
-            DeskPageHeading(title: "远程协助", subtitle: "允许他人连接这台 Mac，或发起到另一台设备的远程连接。")
+            Text("允许他人连接这台 Mac，或发起到另一台设备的远程连接。")
+                .font(.callout)
+                .foregroundStyle(.secondary)
 
-            HStack(alignment: .top, spacing: 18) {
-                IncomingCard(host: host, openSettings: openSettings)
-                    .frame(maxWidth: .infinity)
-                ConnectView(client: client, focusConnectionCode: $focusConnectionCode)
-                    .frame(maxWidth: .infinity)
+            IncomingCard(host: host, openSettings: openSettings)
+
+            ConnectView(client: client, focusConnectionCode: $focusConnectionCode)
+                .id(Self.connectionFormID)
+
+            RecentDevicesView(client: client) { target in
+                guard client.prepareConnection(to: target) else { return }
+                revealConnectionForm()
+                focusConnectionCode = true
             }
         }
     }

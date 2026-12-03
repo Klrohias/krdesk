@@ -13,13 +13,19 @@ struct CloudSession: Codable {
     }
 }
 
-struct CloudDevice: Decodable, Identifiable {
+struct CloudDevice: Codable, Equatable, Identifiable {
     let id: UUID
     let installationId: UUID
     let name: String
     let platform: String
-    private let p2pAvailable: Bool?
+    private var p2pAvailable: Bool?
     var canConnect: Bool { platform == "macos" && p2pAvailable == true }
+
+    var registration: Self {
+        var device = self
+        device.p2pAvailable = nil
+        return device
+    }
 }
 
 struct CloudAPI {
@@ -106,8 +112,16 @@ struct CloudAPI {
     }
 
     func rename(device: UUID, name: String, token: String) async throws -> CloudDevice {
-        try await decode("devices/\(device.uuidString.lowercased())/name", method: "PUT", token: token,
+        try await decode("\(devicePath(device))/name", method: "PUT", token: token,
                          body: JSONEncoder().encode(DeviceName(name: name)))
+    }
+
+    func delete(device: UUID, token: String) async throws {
+        _ = try await request(devicePath(device), method: "DELETE", token: token)
+    }
+
+    private func devicePath(_ device: UUID) -> String {
+        "devices/\(device.uuidString.lowercased())"
     }
 
     private func installationPath(_ installation: UUID) -> String {

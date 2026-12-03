@@ -18,6 +18,7 @@ struct KRDeskApp: App {
                 }
         }
         .defaultSize(width: 980, height: 640)
+        .windowToolbarStyle(.unified(showsTitle: false))
         .windowResizability(.contentMinSize)
 
         Window("krdesk — 远程桌面", id: AppWindow.viewer) {

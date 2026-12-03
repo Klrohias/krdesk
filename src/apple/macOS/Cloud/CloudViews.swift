@@ -94,85 +94,14 @@ struct CloudAccountView: View {
     }
 }
 
-struct CloudDevicesView: View {
-    let cloud: CloudModel
-    let connections: CloudConnections
-    let client: ClientController
-    @Environment(\.openWindow) private var openWindow
-    @State private var renaming: CloudDevice?
-    @State private var newName = ""
-
-    var body: some View {
-        DeskCard(title: "云平台设备", icon: "cloud") {
-            HStack {
-                Text(cloud.session?.account.username ?? "").foregroundStyle(.secondary)
-                Spacer()
-                if cloud.loading { ProgressView().controlSize(.small) }
-                Button("刷新", systemImage: "arrow.clockwise", action: cloud.refresh)
-                    .disabled(cloud.loading)
-            }
-            if let error = cloud.error { Text(error).font(.caption).foregroundStyle(.red) }
-            if let error = connections.viewerError { Text(error).font(.caption).foregroundStyle(.red) }
-            if connections.connecting {
-                HStack {
-                    ProgressView().controlSize(.small)
-                    Text("正在建立 P2P 连接…")
-                    Spacer()
-                    Button("取消", action: connections.cancelOutgoing)
-                }
-            }
-            if cloud.devices.isEmpty && !cloud.loading && cloud.error == nil {
-                Text("该账号下暂无已注册设备。").foregroundStyle(.secondary)
-            }
-            ForEach(cloud.devices) { device in
-                if device.id != cloud.devices.first?.id { Divider() }
-                HStack(spacing: 12) {
-                    Image(systemName: "laptopcomputer").foregroundStyle(.secondary).accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(device.name).fontWeight(.medium)
-                        Text(device.platform).font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if device.id == cloud.localDevice?.id { Text("本机").font(.caption).foregroundStyle(.secondary) }
-                    if device.canConnect, device.id != cloud.localDevice?.id, cloud.signaling != nil {
-                        Button("连接") { connections.connect(device) { openWindow(id: AppWindow.viewer) } }
-                            .disabled(connections.connecting || client.connecting || client.canShowViewer)
-                    }
-                    Button("重命名") {
-                        newName = device.name
-                        renaming = device
-                    }
-                    .disabled(cloud.loading)
-                    .accessibilityLabel("重命名 \(device.name)")
-                }
-            }
+extension CloudDevice {
+    var icon: String {
+        switch platform {
+        case "macos": "laptopcomputer"
+        case "android", "ios": "smartphone"
+        case "ipados": "ipad"
+        case "web": "globe"
+        default: "display"
         }
-        .sheet(item: $renaming) { device in
-            VStack(alignment: .leading, spacing: 16) {
-                Text("重命名设备").font(.title2.bold())
-                TextField("设备名称", text: $newName)
-                    .onSubmit { saveName(device) }
-                HStack {
-                    Spacer()
-                    Button("取消") { renaming = nil }.keyboardShortcut(.cancelAction)
-                    Button("保存") { saveName(device) }.keyboardShortcut(.defaultAction)
-                        .disabled(!canSaveName)
-                }
-            }
-            .padding(24)
-            .frame(width: 360)
-        }
-    }
-
-    private var canSaveName: Bool {
-        let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !name.isEmpty && name.unicodeScalars.count <= 80 &&
-            !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) && !cloud.loading
-    }
-
-    private func saveName(_ device: CloudDevice) {
-        guard canSaveName else { return }
-        cloud.rename(device, to: newName)
-        renaming = nil
     }
 }
