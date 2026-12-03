@@ -60,7 +60,7 @@ final class HostController {
             return
         }
         guard !mode.usesFixed || fixed != nil else {
-            error = "请先在设置中保存固定验证码。"
+            error = "请先在远程协助中设置固定验证码。"
             return
         }
         do {

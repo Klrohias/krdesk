@@ -11,7 +11,9 @@ struct ViewerView: View {
                 ViewerCanvas(client: client, configuration: client.configuration)
                 if client.configuration == nil {
                     VStack(spacing: 10) {
-                        if client.connecting || client.active != nil { ProgressView().controlSize(.small).tint(.white) }
+                        if (client.connecting && client.accessCodePrompt == nil) || client.active != nil {
+                            ProgressView().controlSize(.small).tint(.white)
+                        }
                         Text(client.error.isEmpty ? client.status : client.error).foregroundStyle(.white)
                     }
                     .padding()
@@ -32,6 +34,7 @@ struct ViewerView: View {
             .padding(8)
         }
         .frame(minWidth: 750, minHeight: 340)
+        .tint(DeskStyle.accent)
         .toolbar {
             ToolbarItem {
                 Button {
@@ -59,6 +62,59 @@ struct ViewerView: View {
                     .disabled(client.active == nil && !client.connecting)
             }
         }
+        .sheet(isPresented: Binding(get: { client.accessCodePrompt != nil }, set: { presented in
+            if !presented { client.cancelAccessCodePrompt() }
+        })) {
+            AccessCodeSheet(client: client)
+        }
         .onDisappear(perform: client.disconnect)
+    }
+}
+
+private struct AccessCodeSheet: View {
+    let client: ClientController
+    @State private var code = ""
+    @State private var remember = false
+    @FocusState private var codeFocused: Bool
+
+    var body: some View {
+        if let prompt = client.accessCodePrompt {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("输入访问验证码").font(.title2.bold())
+                LabeledContent("远程地址", value: prompt.address)
+                SecureField("访问验证码", text: $code)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($codeFocused)
+                    .onSubmit(submit)
+                    .disabled(prompt.submitting)
+                Toggle("记住验证码", isOn: $remember)
+                    .toggleStyle(.checkbox)
+                    .disabled(prompt.submitting)
+                if let error = prompt.error {
+                    Text(error).font(.callout).foregroundStyle(.red)
+                }
+                HStack {
+                    if prompt.submitting { ProgressView().controlSize(.small) }
+                    Spacer()
+                    Button("取消", role: .cancel, action: client.cancelAccessCodePrompt)
+                        .keyboardShortcut(.cancelAction)
+                    Button("连接", action: submit)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(prompt.submitting || !(1...64).contains(code.utf8.count))
+                }
+            }
+            .padding(24)
+            .frame(width: 385)
+            .tint(DeskStyle.accent)
+            .onChange(of: prompt.submitting, initial: true) { _, submitting in
+                if !submitting { codeFocused = true }
+            }
+        }
+    }
+
+    private func submit() {
+        guard client.accessCodePrompt?.submitting == false, (1...64).contains(code.utf8.count) else { return }
+        client.submitAccessCode(code, remember: remember)
+        code = ""
     }
 }

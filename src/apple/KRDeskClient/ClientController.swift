@@ -1,5 +1,6 @@
 import AVFoundation
 import KRDeskCore
+import Network
 import Observation
 import VideoToolbox
 
@@ -17,6 +18,26 @@ struct Target: Codable, Equatable {
               let port = UInt16(port), port > 0 else { return nil }
         self.host = host
         self.port = port
+    }
+
+    init?(endpoint: String) {
+        let value = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaultPort = String(Wire.defaultPort)
+        if value.hasPrefix("[") {
+            guard let end = value.firstIndex(of: "]") else { return nil }
+            let host = String(value[value.index(after: value.startIndex)..<end])
+            let suffix = value[value.index(after: end)...]
+            guard IPv6Address(host) != nil, suffix.isEmpty || suffix.hasPrefix(":") else { return nil }
+            self.init(host, port: suffix.isEmpty ? defaultPort : String(suffix.dropFirst()))
+        } else if let colon = value.lastIndex(of: ":"), IPv6Address(value) == nil {
+            self.init(String(value[..<colon]), port: String(value[value.index(after: colon)...]))
+        } else {
+            self.init(value, port: defaultPort)
+        }
+        guard !host.contains("["), !host.contains("]"), !host.contains("@"),
+              !host.contains("?"), !host.contains("#"), !host.contains("\\"),
+              !host.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              !host.contains(":") || IPv6Address(host) != nil else { return nil }
     }
 }
 
@@ -48,6 +69,7 @@ final class ClientController {
     var host = UserDefaults.standard.string(forKey: "lastViewerHost") ?? ""
     var port = UserDefaults.standard.string(forKey: "lastViewerPort") ?? String(Wire.defaultPort)
     var code = ""
+    var address = ""
     var tier = Bitrate.eight
     var customMbps = "12"
     var fps: UInt16 = 60
@@ -60,6 +82,7 @@ final class ClientController {
     private(set) var status = "可以连接"
     private(set) var error = ""
     private(set) var deviceConfirmation: DeviceConfirmation?
+    private(set) var accessCodePrompt: AccessCodePrompt?
     private(set) var recentDevices: [RecentDevice] = ClientController.loadRecentDevices()
     var muted = false { didSet { session?.setMuted(muted) } }
 
@@ -68,11 +91,30 @@ final class ClientController {
         let pin: DevicePin
     }
 
+    struct AccessCodePrompt {
+        let address: String
+        var error: String?
+        var submitting = false
+    }
+
     private struct PendingConnection {
         let target: Target
-        let code: String
+        let code: String?
         let settings: Wire.Settings
     }
+
+    private struct DirectConnection {
+        let target: Target
+        let settings: Wire.Settings
+        let pin: DevicePin
+        var credentialKey: String { Self.credentialKey(for: target, pin: pin) }
+
+        static func credentialKey(for target: Target, pin: DevicePin) -> String {
+            "viewer-code-v1:\(target.key):\(pin.storageValue)"
+        }
+    }
+
+    private enum CodeSource { case supplied, entered, saved }
 
     enum Bitrate: String, CaseIterable {
         case two = "2 Mbps", eight = "8 Mbps", twenty = "20 Mbps", custom = "自定义"
@@ -92,15 +134,18 @@ final class ClientController {
     @ObservationIgnored private var fingerprintProbe: (any DeviceIdentityProbe)?
     private let connectionProvider: any ViewerConnectionProvider
     private var pendingConnection: PendingConnection?
+    private var codeConnection: DirectConnection?
+    @ObservationIgnored private var codeToRemember: String?
     let layer = AVSampleBufferDisplayLayer()
 
     var target: Target? { Target(host, port: port) }
-    var remembered: Bool { target.flatMap { storedPin(for: $0) } != nil }
+    var remembered: Bool { target.map(isTrusted) == true }
     var canInput: Bool { active != nil && configuration != nil }
     var canShowViewer: Bool { pendingConnection == nil && (connecting || active != nil) }
 
     init(connectionProvider: any ViewerConnectionProvider = DirectQUICConnections()) {
         self.connectionProvider = connectionProvider
+        address = target?.address ?? host
         layer.videoGravity = .resizeAspect
     }
 
@@ -108,6 +153,7 @@ final class ClientController {
         guard !connecting, session == nil else { return false }
         host = target.host
         port = String(target.port)
+        address = target.address
         code = ""
         error = ""
         return true
@@ -121,6 +167,28 @@ final class ClientController {
         guard (1...64).contains(code.utf8.count) else { error = "请输入对方提供的有效验证码。"; return false }
         let request = PendingConnection(target: target, code: code, settings: settings)
         code = ""
+        return prepareDirectConnection(request)
+    }
+
+    func connectDirect(cloudEnabled: Bool) -> Bool {
+        guard !connecting, session == nil else { return false }
+        error = ""
+        let value = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cloudEnabled, !value.isEmpty, value.utf8.allSatisfy({ (48...57).contains($0) }) {
+            error = "设备 ID 连接尚未开放。请选择「我的设备」，或输入远程地址。"
+            return false
+        }
+        guard let target = Target(endpoint: value) else {
+            error = "请输入有效的远程地址，例如 127.0.0.1:11111。"
+            return false
+        }
+        guard let settings = requested() else { return false }
+        address = target.address
+        return prepareDirectConnection(PendingConnection(target: target, code: nil, settings: settings))
+    }
+
+    private func prepareDirectConnection(_ request: PendingConnection) -> Bool {
+        let target = request.target
         if let pin = storedPin(for: target) { return startSession(request, pin: pin) }
         do {
             let probe = try connectionProvider.probe(host: target.host, port: target.port)
@@ -162,11 +230,41 @@ final class ClientController {
     }
 
     private func startSession(_ request: PendingConnection, pin: DevicePin) -> Bool {
-        let target = request.target
+        let direct = DirectConnection(target: request.target, settings: request.settings, pin: pin)
+        if let code = request.code { return startDirectSession(direct, code: code, source: .supplied) }
+        if let code = Self.savedCode(for: direct.credentialKey) {
+            return startDirectSession(direct, code: code, source: .saved)
+        }
+        requestAccessCode(for: direct)
+        return true
+    }
+
+    func submitAccessCode(_ code: String, remember: Bool) {
+        guard let direct = codeConnection, accessCodePrompt?.submitting == false,
+              (1...64).contains(code.utf8.count) else { return }
+        accessCodePrompt?.submitting = true
+        accessCodePrompt?.error = nil
+        codeToRemember = remember ? code : nil
+        _ = startDirectSession(direct, code: code, source: .entered)
+    }
+
+    func cancelAccessCodePrompt() {
+        if accessCodePrompt != nil { disconnect() }
+    }
+
+    private func requestAccessCode(for direct: DirectConnection, error: String? = nil) {
+        codeConnection = direct
+        accessCodePrompt = AccessCodePrompt(address: direct.target.address, error: error)
+        connecting = true
+        status = "等待输入访问验证码…"
+    }
+
+    private func startDirectSession(_ direct: DirectConnection, code: String, source: CodeSource) -> Bool {
+        let target = direct.target
         do {
-            let link = try connectionProvider.connect(host: target.host, port: target.port, pin: pin)
-            installSession(link, authentication: Wire.Authentication(code: request.code), settings: request.settings,
-                           target: target, pin: pin)
+            let link = try connectionProvider.connect(host: target.host, port: target.port, pin: direct.pin)
+            installSession(link, authentication: Wire.Authentication(code: code), settings: direct.settings,
+                           direct: direct, codeSource: source)
             return true
         } catch {
             reset()
@@ -179,7 +277,7 @@ final class ClientController {
         guard !connecting, session == nil, let settings = requested() else { link.stop(); return false }
         error = ""
         cloudSession = true
-        installSession(link, authentication: authentication, settings: settings, target: nil, pin: nil)
+        installSession(link, authentication: authentication, settings: settings)
         return true
     }
 
@@ -188,7 +286,7 @@ final class ClientController {
     }
 
     private func installSession(_ link: any SessionConnection, authentication: Wire.Authentication,
-                                settings: Wire.Settings, target: Target?, pin: DevicePin?) {
+                                settings: Wire.Settings, direct: DirectConnection? = nil, codeSource: CodeSource = .supplied) {
         let id = UUID()
         epoch = id
         let viewer = ViewerSession(link: link, authentication: authentication, settings: settings)
@@ -198,14 +296,23 @@ final class ClientController {
         viewer.start(verified: { [weak self] in
             DispatchQueue.main.async {
                 guard let self, self.epoch == id else { return }
-                if let target, let pin { self.remember(pin, for: target) }
+                if let direct { self.remember(direct.pin, for: direct.target) }
             }
         }, accepted: { [weak self] actual, textInput in
             DispatchQueue.main.async {
                 guard let self, self.epoch == id else { return }
                 self.active = actual
                 self.supportsTextInput = textInput
-                if let target { self.recordConnection(to: target) }
+                if let direct {
+                    self.recordConnection(to: direct.target)
+                    if let code = self.codeToRemember {
+                        do { try Self.saveCode(code, for: direct.credentialKey) }
+                        catch { self.error = "无法记住访问验证码（\(error.localizedDescription)）。" }
+                    }
+                }
+                self.codeToRemember = nil
+                self.codeConnection = nil
+                self.accessCodePrompt = nil
                 self.connecting = false
                 self.status = "正在等待画面…"
             }
@@ -241,6 +348,13 @@ final class ClientController {
         }, closed: { [weak self] error in
             DispatchQueue.main.async {
                 guard let self, self.epoch == id else { return }
+                if let direct, codeSource != .supplied, self.active == nil,
+                   case .result(.invalidCode)? = error as? ClientError {
+                    if codeSource == .saved { try? Self.removeCode(for: direct.credentialKey) }
+                    self.reset(keepingCodePrompt: true)
+                    self.requestAccessCode(for: direct, error: error?.localizedDescription)
+                    return
+                }
                 self.reset()
                 if let error { self.error = error.localizedDescription }
             }
@@ -282,8 +396,43 @@ final class ClientController {
 
     func forgetPairing() {
         guard let target else { return }
+        forgetPairing(for: target)
+    }
+
+    func isTrusted(_ target: Target) -> Bool { storedPin(for: target) != nil }
+
+    func forgetPairing(for target: Target) {
+        if let pin = storedPin(for: target) {
+            do { try Self.removeCode(for: DirectConnection.credentialKey(for: target, pin: pin)) }
+            catch {
+                self.error = "无法删除已记住的访问验证码（\(error.localizedDescription)）。"
+                return
+            }
+        }
         savedPins.removeValue(forKey: target.key)
         error = ""
+    }
+
+    private static func savedCode(for key: String) -> String? {
+        #if os(macOS)
+        guard let data = try? SecretStore.read(key), let code = String(data: data, encoding: .utf8),
+              (1...64).contains(data.count) else { return nil }
+        return code
+        #else
+        return nil
+        #endif
+    }
+
+    private static func saveCode(_ code: String, for key: String) throws {
+        #if os(macOS)
+        try SecretStore.write(Data(code.utf8), account: key)
+        #endif
+    }
+
+    private static func removeCode(for key: String) throws {
+        #if os(macOS)
+        try SecretStore.remove(key)
+        #endif
     }
 
     private var savedPins = UserDefaults.standard.dictionary(forKey: "viewerPins") as? [String: String] ?? [:] {
@@ -329,12 +478,15 @@ final class ClientController {
         return Wire.Settings(bitrate: bitrate, fps: fps)
     }
 
-    private func reset() {
+    private func reset(keepingCodePrompt: Bool = false) {
         epoch = UUID()
         fingerprintProbe?.cancel()
         fingerprintProbe = nil
         pendingConnection = nil
         deviceConfirmation = nil
+        codeConnection = nil
+        if !keepingCodePrompt { accessCodePrompt = nil }
+        codeToRemember = nil
         session = nil
         cloudSession = false
         active = nil

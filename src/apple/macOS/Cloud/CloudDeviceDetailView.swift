@@ -13,6 +13,7 @@ struct CloudDeviceDetailView: View {
 
     private var isConnectionTarget: Bool { connections.viewerDeviceID == device.id }
     private var isConnectingToDevice: Bool { isConnectionTarget && connections.connecting }
+    private var isOnline: Bool { device.isOnline == true }
 
     private var connectionUnavailableReason: LocalizedStringKey? {
         if cloud.localDevice?.id == device.id { return "这是本机" }
@@ -26,6 +27,9 @@ struct CloudDeviceDetailView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             desktopCard
+                .disabled(!isOnline && !isConnectingToDevice)
+                .grayscale(isOnline ? 0 : 1)
+                .opacity(isOnline ? 1 : 0.58)
             if let error = cloud.error {
                 Text(error).font(.callout).foregroundStyle(.red)
             }
@@ -34,7 +38,7 @@ struct CloudDeviceDetailView: View {
             }
         }
         .toolbar {
-            DetailTitleToolbar(title: device.name) { deviceMenu }
+            DetailTitleToolbar(title: device.name, online: isOnline) { deviceMenu }
         }
         .sheet(isPresented: $showingRename) { renameSheet }
         .alert("删除设备？", isPresented: $showingDelete) {
@@ -73,6 +77,7 @@ struct CloudDeviceDetailView: View {
         return HStack(spacing: 0) {
             desktopPreview
             remoteTools
+                .disabled(!isOnline)
                 .frame(width: 208)
                 .frame(maxHeight: .infinity, alignment: .top)
                 .overlay(alignment: .leading) {

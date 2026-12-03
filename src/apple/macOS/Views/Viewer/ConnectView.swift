@@ -2,29 +2,22 @@ import SwiftUI
 
 struct ConnectView: View {
     @Bindable var client: ClientController
-    @Binding var focusConnectionCode: Bool
-    @FocusState private var codeFocused: Bool
+    let cloudEnabled: Bool
+    @Binding var focusAddress: Bool
+    @FocusState private var addressFocused: Bool
     @Environment(\.openWindow) private var openWindow
+
+    private var addressLabel: LocalizedStringKey { cloudEnabled ? "设备 ID 或远程地址" : "远程地址" }
 
     var body: some View {
         DeskCard(title: "发起远程连接", icon: "arrow.up.right") {
             VStack(alignment: .leading, spacing: 11) {
-                HStack(spacing: 10) {
-                    field("远程地址") {
-                        TextField("远程地址", text: $client.host, prompt: Text("IP 或主机名"))
-                    }
-                    field("UDP 端口") {
-                        TextField("UDP 端口", text: $client.port)
-                    }
-                    .frame(width: 74)
-                }
-                field("访问验证码") {
-                    SecureField("访问验证码", text: $client.code, prompt: Text("输入对方提供的验证码"))
-                        .focused($codeFocused)
-                        .onSubmit(connect)
-                }
-                if client.remembered {
-                    LabeledContent("设备已信任") { Button("忘记设备", action: client.forgetPairing) }
+                Text(addressLabel).font(.caption.weight(.medium)).foregroundStyle(.secondary).accessibilityHidden(true)
+                TextField(addressLabel, text: $client.address, prompt: Text("127.0.0.1:11111"))
+                    .focused($addressFocused)
+                    .onSubmit(connect)
+                if let target = Target(endpoint: client.address), client.isTrusted(target) {
+                    LabeledContent("设备已信任") { Button("忘记设备") { client.forgetPairing(for: target) } }
                 }
             }
             .textFieldStyle(.roundedBorder)
@@ -38,7 +31,7 @@ struct ConnectView: View {
             }
             HStack {
                 if client.connecting || client.active != nil {
-                    Button(client.canShowViewer ? "断开连接" : "取消连接", action: client.disconnect)
+                    Button(client.active == nil ? "取消连接" : "断开连接", action: client.disconnect)
                         .buttonStyle(.bordered)
                     if client.canShowViewer {
                         Button("打开远程窗口", action: showViewer).buttonStyle(.borderless)
@@ -54,22 +47,15 @@ struct ConnectView: View {
             }
             .controlSize(.large)
         }
-        .onChange(of: focusConnectionCode, initial: true) { _, shouldFocus in
+        .onChange(of: focusAddress, initial: true) { _, shouldFocus in
             guard shouldFocus else { return }
-            codeFocused = true
-            focusConnectionCode = false
-        }
-    }
-
-    private func field<Content: View>(_ label: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(label).font(.caption.weight(.medium)).foregroundStyle(.secondary).accessibilityHidden(true)
-            content().labelsHidden()
+            addressFocused = true
+            focusAddress = false
         }
     }
 
     private func connect() {
-        if client.connect() { showViewer() }
+        if client.connectDirect(cloudEnabled: cloudEnabled) { showViewer() }
     }
 
     private func showViewer() { openWindow(id: AppWindow.viewer) }

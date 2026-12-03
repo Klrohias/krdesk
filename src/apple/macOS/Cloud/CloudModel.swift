@@ -119,7 +119,7 @@ final class CloudModel {
             let updated = try await api.rename(device: device.id, name: name, token: session.accessToken)
             try Task.checkCancellation()
             if var devices = self.deviceList, let index = devices.firstIndex(where: { $0.id == updated.id }) {
-                devices[index] = updated
+                devices[index] = updated.preservingPresence(from: devices[index])
                 self.updateDevices(devices, endpoint: api.base, session: session)
             }
         }
@@ -145,9 +145,14 @@ final class CloudModel {
     }
 
     private func loadDevices(_ api: CloudAPI, session: CloudSession) async throws {
-        let result = try await api.devices(token: session.accessToken)
-        try Task.checkCancellation()
-        updateDevices(result, endpoint: api.base, session: session)
+        do {
+            let result = try await api.devices(token: session.accessToken)
+            try Task.checkCancellation()
+            updateDevices(result, endpoint: api.base, session: session)
+        } catch {
+            if !Task.isCancelled { deviceList = deviceList?.map(\.registration) }
+            throw error
+        }
     }
 
     private func updateDevices(_ devices: [CloudDevice], endpoint: URL, session: CloudSession) {

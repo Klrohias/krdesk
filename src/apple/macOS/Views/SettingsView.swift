@@ -1,5 +1,4 @@
 import AppKit
-import KRDeskCore
 import SwiftUI
 
 struct SettingsView: View {
@@ -8,8 +7,6 @@ struct SettingsView: View {
     let cloud: CloudModel
     let cloudConnections: CloudConnections
     @State private var advanced = false
-    @State private var fixedCodeDraft = ""
-    @State private var savedFixedCode = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
@@ -37,11 +34,8 @@ struct SettingsView: View {
                     hostSettings
                 }
                 .frame(maxWidth: .infinity)
-                VStack(spacing: 18) {
-                    accessCodes
-                    streamSettings
-                }
-                .frame(maxWidth: .infinity)
+                streamSettings
+                    .frame(maxWidth: .infinity)
             }
             if !host.error.isEmpty {
                 Text(host.error).font(.callout).foregroundStyle(.red).textSelection(.enabled)
@@ -85,30 +79,6 @@ struct SettingsView: View {
         }
     }
 
-    private var accessCodes: some View {
-        DeskCard(title: "访问验证", icon: "lock") {
-            Picker("验证码模式", selection: Binding(get: { host.mode }, set: host.setMode)) {
-                Text("临时验证码").tag(CodeGate.Mode.temporary)
-                Text("固定验证码").tag(CodeGate.Mode.fixed)
-                Text("任一验证码").tag(CodeGate.Mode.either)
-            }
-            HStack {
-                SecureField(host.fixedConfigured ? "更改固定验证码" : "设置固定验证码", text: $fixedCodeDraft)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit(saveFixedCode)
-                    .onChange(of: fixedCodeDraft) { _, draft in
-                        if !draft.isEmpty { savedFixedCode = false }
-                    }
-                Button("保存", action: saveFixedCode).disabled(fixedCodeDraft.isEmpty)
-            }
-            if savedFixedCode {
-                Label("固定验证码已保存", systemImage: "checkmark.circle")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
     private var streamSettings: some View {
         DeskCard(title: "远程画质", icon: "slider.horizontal.3") {
             StreamControls(client: client)
@@ -128,15 +98,6 @@ struct SettingsView: View {
                 Button("打开系统设置…", action: action)
                     .accessibilityLabel(Text(name) + Text("：打开系统设置"))
             }
-        }
-    }
-
-    private func saveFixedCode() {
-        guard !fixedCodeDraft.isEmpty else { return }
-        host.saveFixed(fixedCodeDraft)
-        if host.error.isEmpty {
-            fixedCodeDraft = ""
-            savedFixedCode = true
         }
     }
 }

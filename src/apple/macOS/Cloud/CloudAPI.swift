@@ -19,12 +19,19 @@ struct CloudDevice: Codable, Equatable, Identifiable {
     let name: String
     let platform: String
     private var p2pAvailable: Bool?
+    var isOnline: Bool? { p2pAvailable }
     var supportsHosting: Bool { platform == "macos" || platform == "windows" }
     var canConnect: Bool { supportsHosting && p2pAvailable == true }
 
     var registration: Self {
         var device = self
         device.p2pAvailable = nil
+        return device
+    }
+
+    func preservingPresence(from previous: Self) -> Self {
+        var device = self
+        device.p2pAvailable = previous.p2pAvailable
         return device
     }
 }

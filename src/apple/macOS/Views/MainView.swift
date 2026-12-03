@@ -42,7 +42,8 @@ struct MainView: View {
                         } else if destination == .settings {
                             SettingsView(host: host, client: client, cloud: cloud, cloudConnections: cloudConnections)
                         } else {
-                            AssistanceView(host: host, client: client, openSettings: { destination = .settings }) {
+                            AssistanceView(host: host, client: client, cloudEnabled: cloud.enabled,
+                                           openSettings: { destination = .settings }) {
                                 scroll.scrollTo(AssistanceView.connectionFormID, anchor: .top)
                             }
                         }
@@ -107,9 +108,7 @@ struct MainView: View {
                         }
                     } else {
                         ForEach(cloud.devices) { device in
-                            Label(device.name, systemImage: device.icon)
-                                .lineLimit(1)
-                                .help(device.name)
+                            deviceRow(device)
                                 .tag(Destination.device(device.id))
                         }
                     }
@@ -142,23 +141,50 @@ struct MainView: View {
         .listStyle(.sidebar)
         .navigationSplitViewColumnWidth(min: 165, ideal: 190, max: 235)
     }
+
+    private func deviceRow(_ device: CloudDevice) -> some View {
+        let status: LocalizedStringKey = switch device.isOnline {
+        case true?: "在线"
+        case false?: "离线"
+        case nil: "待确认"
+        }
+        let statusColor: Color = if destination == .device(device.id) {
+            .primary
+        } else {
+            device.isOnline == true ? DeskStyle.accent : .secondary
+        }
+        return HStack(spacing: 6) {
+            Label(device.name, systemImage: device.icon)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            Text(status)
+                .foregroundStyle(statusColor)
+                .font(.caption)
+                .fixedSize()
+        }
+        .help(device.name)
+    }
 }
 
 enum DeskStyle {
     static let pageInset: CGFloat = 32
 
-    static let accent = Color(nsColor: NSColor(name: nil) { appearance in
-        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
-            return NSColor(srgbRed: 0.51, green: 0.62, blue: 1, alpha: 1)
-        }
-        return NSColor(srgbRed: 0.20, green: 0.36, blue: 0.87, alpha: 1)
-    })
+    static let accent = Color("AccentColor")
 }
 
-struct DeskCard<Content: View>: View {
+struct DeskCard<Content: View, Accessory: View>: View {
     let title: LocalizedStringKey
     let icon: String
-    @ViewBuilder let content: Content
+    let accessory: Accessory
+    let content: Content
+
+    init(title: LocalizedStringKey, icon: String, @ViewBuilder accessory: () -> Accessory,
+         @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.icon = icon
+        self.accessory = accessory()
+        self.content = content()
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 17) {
@@ -170,6 +196,8 @@ struct DeskCard<Content: View>: View {
                     .background(DeskStyle.accent.opacity(0.11), in: .rect(cornerRadius: 9))
                     .accessibilityHidden(true)
                 Text(title).font(.system(size: 17, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 8)
+                accessory
             }
             content
         }
@@ -182,13 +210,28 @@ struct DeskCard<Content: View>: View {
     }
 }
 
+extension DeskCard where Accessory == EmptyView {
+    init(title: LocalizedStringKey, icon: String, @ViewBuilder content: () -> Content) {
+        self.init(title: title, icon: icon, accessory: { EmptyView() }, content: content)
+    }
+}
+
 struct DetailTitleToolbar<Actions: View>: ToolbarContent {
     let title: String
+    var online = false
     @ViewBuilder let actions: Actions
 
     var body: some ToolbarContent {
         let item = ToolbarItem(placement: .navigation) {
             HStack(spacing: 6) {
+                if online {
+                    Text("在线")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(DeskStyle.accent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(DeskStyle.accent.opacity(0.13), in: .capsule)
+                }
                 Text(title)
                     .font(.headline)
                     .lineLimit(1)
