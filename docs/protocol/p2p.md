@@ -1,6 +1,6 @@
 # Peer-to-peer connections
 
-A macOS, Windows, or Android viewer can connect from the device list to a macOS or Windows host registered to the same cloud account. macOS and Android viewers can also enter a shareable device ID to request remote assistance from an opted-in macOS host on the same cloud platform, including hosts registered to another account. Remote assistance by ID requires the host's access code. macOS requires an unlocked console with screen recording and input permissions. Windows announces presence while hosting is enabled and uses either the signed-in user process or the Windows service. macOS forwards QUIC between its selected UDP path and a private loopback Network.framework listener. Windows hands the nominated socket to Quinn, and Android hands it to Kwik.
+A macOS, Windows, or Android viewer can connect from the device list to a macOS or Windows host registered to the same cloud account. All three viewers can also enter a shareable device ID and access code to request remote assistance from a macOS or Windows host that has enabled it on the same cloud platform, including a host registered to another account. macOS requires an unlocked console with screen recording and input permissions. Windows announces presence while hosting is enabled and uses either the signed-in user process or the Windows service. macOS forwards QUIC between its selected UDP path and a private loopback Network.framework listener. Windows hands the nominated socket to Quinn, and Android hands it to Kwik.
 
 ## Signaling API
 
@@ -44,4 +44,4 @@ A description may include up to 16 IPv4 candidates. Each side binds one ephemera
 
 This version uses STUN and authenticated IPv4 UDP checks. Networks that prevent direct UDP connectivity return a timeout. The cloud service carries signaling and the optional STUN binding exchange. Media and input flow between the peers. Turning off cloud features closes cloud sessions and withdraws host presence while preserving the saved login.
 
-On macOS, the private QUIC listener used for P2P binds to an ephemeral loopback port. With ID-only hosting selected, the configured UDP port for direct IP access stays closed.
+On macOS, the private QUIC listener used for P2P binds to an ephemeral loopback port. With ID-only hosting selected, macOS and Windows leave the configured UDP port for direct IP access closed.

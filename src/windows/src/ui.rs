@@ -8,9 +8,9 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 use anyhow::{Result, ensure};
 use gpui::{
     AnyWindowHandle, App, Application, Bounds, ClipboardItem, Context, Entity, FocusHandle,
-    IntoElement, Modifiers, MouseButton, Pixels, Point, Render, RenderImage, SharedString,
-    Subscription, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, canvas,
-    div, point, prelude::*, px, rgb, size,
+    IntoElement, Modifiers, MouseButton, Pixels, Point, Render, RenderImage, ScrollHandle,
+    SharedString, Subscription, TitlebarOptions, Window, WindowBounds, WindowControlArea,
+    WindowOptions, canvas, div, point, prelude::*, px, rgb, size,
 };
 use gpui_component::{
     Disableable, Root, Theme, ThemeMode,
@@ -26,9 +26,12 @@ use crate::{
     auth::{self, CodeMode},
     p2p::Credentials,
     platform::tray::{Action as TrayAction, Tray},
-    preferences::{self, HostMode, Preferences, RecentTarget, Target},
+    preferences::{self, HostMode, IncomingMode, Preferences, RecentTarget, Target},
     service,
-    session::{self, HostEvent, HostOptions, ViewCommand, ViewEvent, ViewerOptions, ViewerTarget},
+    session::{
+        self, HostEvent, HostOptions, ViewCommand, ViewEvent, ViewStats, ViewerOptions,
+        ViewerTarget,
+    },
     transport::Store,
     wire::{
         DEFAULT_PORT,
@@ -153,6 +156,11 @@ struct ViewHandle {
     sequence: u32,
     modifiers: Modifiers,
     settings: pb::Settings,
+    stats: Option<ViewStats>,
+    quality_open: bool,
+    quality_error: Option<String>,
+    controls_open: bool,
+    info_open: bool,
     quality_pending: bool,
     remote_buttons: [bool; 3],
 }
@@ -163,6 +171,8 @@ struct Desk {
     preferences: Preferences,
     preferences_status: String,
     destination: Destination,
+    page_scroll: ScrollHandle,
+    direct_form_y: Cell<Option<Pixels>>,
     settings_tab: SettingsTab,
     cloud: CloudState,
     fixed_saved: bool,
@@ -172,11 +182,13 @@ struct Desk {
     service_revision: u64,
     tray: Option<Tray>,
     address: Entity<InputState>,
-    view_port: Entity<InputState>,
     view_code: Entity<InputState>,
+    code_prompt: Option<RecentTarget>,
     host_port: Entity<InputState>,
     fixed_code: Entity<InputState>,
     bitrate: Entity<InputState>,
+    session_bitrate: Entity<InputState>,
+    session_fps: u32,
     committed: Entity<InputState>,
     mode: CodeMode,
     fps: u32,
@@ -184,6 +196,7 @@ struct Desk {
     viewer: Option<ViewHandle>,
     host_status: String,
     view_status: String,
+    show_host_fingerprint: bool,
     cloud_view_status: Option<(uuid::Uuid, String)>,
     viewport: Rc<Cell<Option<Bounds<Pixels>>>>,
     focus: FocusHandle,
@@ -210,13 +223,14 @@ impl Desk {
         let focus = cx.focus_handle();
         let committed = field(window, cx, "", "输入要发送的文字", false);
         let view_code = field(window, cx, "", "主机显示的访问码", true);
+        let address = field(window, cx, "", "IP 地址、主机名或主机:端口", false);
         let fixed_code = field(window, cx, "", "8–64 个 UTF-8 字节", true);
         let (tray_actions, mut actions) = mpsc::unbounded_channel();
         let tray = Tray::new(window, tray_actions).ok();
         let desk = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             desk.update(cx, |this, _| {
-                if this.service_busy {
+                if this.service_busy || this.cloud_mutating() {
                     return false;
                 }
                 if this.host.is_some()
@@ -282,9 +296,14 @@ impl Desk {
                     this.send_text(window, cx);
                 }
             }),
-            cx.subscribe_in(&view_code, window, |this, _, event, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) && this.viewer.is_none() {
-                    this.connect(cx);
+            cx.subscribe_in(&view_code, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_code(window, cx);
+                }
+            }),
+            cx.subscribe_in(&address, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.connect(window, cx);
                 }
             }),
         ];
@@ -293,6 +312,8 @@ impl Desk {
             window: window.window_handle(),
             preferences_status,
             destination: Destination::Assistance,
+            page_scroll: ScrollHandle::new(),
+            direct_form_y: Cell::new(None),
             settings_tab: SettingsTab::Remote,
             cloud,
             fixed_saved,
@@ -304,8 +325,8 @@ impl Desk {
             focus,
             committed,
             view_code,
-            address: field(window, cx, "", "IP 地址或计算机名", false),
-            view_port: field(window, cx, DEFAULT_PORT.to_string(), "UDP 端口", false),
+            address,
+            code_prompt: None,
             host_port: field(
                 window,
                 cx,
@@ -321,6 +342,8 @@ impl Desk {
                 "0.5–50",
                 false,
             ),
+            session_bitrate: field(window, cx, "", "0.5–50", false),
+            session_fps: preferences.fps,
             mode: preferences.code_mode,
             fps: preferences.fps,
             preferences,
@@ -328,6 +351,7 @@ impl Desk {
             viewer: None,
             host_status: String::new(),
             view_status: String::new(),
+            show_host_fingerprint: false,
             cloud_view_status: None,
             viewport: Rc::new(Cell::new(None)),
             _subscriptions: subscriptions,
@@ -335,29 +359,18 @@ impl Desk {
     }
 
     fn endpoint(&self, cx: &App) -> Result<(String, u16)> {
-        let host = self.address.read(cx).value();
-        let host = host.trim();
-        let host = host
-            .strip_prefix('[')
-            .and_then(|value| value.strip_suffix(']'))
-            .unwrap_or(host);
-        ensure!(!host.is_empty() && !host.contains(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '\\' | '[' | ']')), "请输入有效的 IP 地址或主机名");
-        Ok((host.to_owned(), port(&self.view_port.read(cx).value())?))
+        direct_endpoint(&self.address.read(cx).value(), &DEFAULT_PORT.to_string())
     }
 
     fn quality(&self, cx: &App) -> Result<pb::Settings> {
-        let mbps: f64 = self
-            .bitrate
-            .read(cx)
-            .value()
-            .trim()
-            .parse()
-            .map_err(|_| anyhow::anyhow!("请输入 0.5–50 Mbps 的码率"))?;
-        ensure!((0.5..=50.0).contains(&mbps), "请输入 0.5–50 Mbps 的码率");
-        Ok(pb::Settings {
-            bitrate: (mbps * 1_000_000.0).round() as u32,
-            fps: self.fps,
-        })
+        quality(&self.bitrate.read(cx).value(), self.fps)
+    }
+
+    fn navigate(&mut self, destination: Destination) {
+        if self.destination != destination {
+            self.destination = destination;
+            self.page_scroll.set_offset(point(px(0.), px(0.)));
+        }
     }
 
     fn start_host(&mut self, cx: &mut Context<Self>) {
@@ -490,7 +503,7 @@ impl Desk {
             }
             TrayAction::Disconnect => self.disconnect_host(cx),
             TrayAction::Quit => {
-                if !self.service_busy {
+                if !self.service_busy && !self.cloud_mutating() {
                     self.stop_for_exit();
                     cx.quit();
                 }
@@ -498,30 +511,94 @@ impl Desk {
         }
     }
 
-    fn connect(&mut self, cx: &mut Context<Self>) {
-        let direct = (|| -> Result<_> {
+    fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.viewer.is_some() || self.code_prompt.is_some() {
+            return;
+        }
+        let target = (|| -> Result<_> {
+            let address = self.address.read(cx).value();
+            let address = address.trim();
+            if self.preferences.cloud_enabled
+                && !address.is_empty()
+                && address.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return self.assistance_target(address);
+            }
             let (host, port) = self.endpoint(cx)?;
-            let access_code = self.view_code.read(cx).value().to_string();
-            ensure!(auth::valid_code(&access_code), "请输入有效的主机访问码");
-            let target = Target { host, port };
-            Ok((
-                ViewerOptions {
-                    target: ViewerTarget::Direct {
-                        target: target.clone(),
-                        access_code,
-                    },
-                    settings: self.quality(cx)?,
-                },
-                RecentTarget::Direct(target),
-            ))
+            Ok(RecentTarget::Direct(Target { host, port }))
         })();
-        match direct {
-            Ok((options, target)) => self.start_viewer(options, target, cx),
+        match target {
+            Ok(target) => {
+                self.view_status.clear();
+                self.code_prompt = Some(target);
+                self.view_code
+                    .update(cx, |field, cx| field.set_value("", window, cx));
+                cx.on_next_frame(window, |this, window, cx| {
+                    this.view_code
+                        .update(cx, |field, cx| field.focus(window, cx))
+                });
+                cx.notify();
+            }
             Err(error) => {
                 self.view_status = error.to_string();
                 cx.notify();
             }
         }
+    }
+
+    fn submit_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.code_prompt.clone() else {
+            return;
+        };
+        let options = (|| -> Result<_> {
+            let access_code = self.view_code.read(cx).value().to_string();
+            ensure!(
+                auth::valid_code(&access_code),
+                "请输入 8 至 64 字节的主机验证码"
+            );
+            let viewer_target = match &target {
+                RecentTarget::Direct(target) => ViewerTarget::Direct {
+                    target: target.clone(),
+                    access_code,
+                },
+                RecentTarget::Assistance { public_id, .. } => {
+                    ensure!(
+                        self.assistance_target(public_id)?.same_device(&target),
+                        "云平台账号已变更，请重新连接"
+                    );
+                    ViewerTarget::Cloud {
+                        credentials: self.assistance_credentials(public_id)?,
+                        target: crate::p2p::Target::Assistance(public_id.clone()),
+                        access_code,
+                    }
+                }
+                RecentTarget::Cloud { .. } => {
+                    unreachable!("same-account sessions do not prompt for codes")
+                }
+            };
+            Ok(ViewerOptions {
+                target: viewer_target,
+                settings: self.quality(cx)?,
+            })
+        })();
+        match options {
+            Ok(options) => {
+                self.dismiss_code(window, cx);
+                self.start_viewer(options, target, cx);
+            }
+            Err(error) => {
+                self.view_status = error.to_string();
+                cx.notify();
+            }
+        }
+    }
+
+    fn dismiss_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.code_prompt = None;
+        self.view_status.clear();
+        self.view_code
+            .update(cx, |field, cx| field.set_value("", window, cx));
+        cx.notify();
     }
 
     fn start_viewer(
@@ -534,6 +611,7 @@ impl Desk {
             return;
         }
         let (stop, stopped) = watch::channel(false);
+        let view_stop = stop.clone();
         let (events, mut incoming) = mpsc::unbounded_channel();
         let (commands, command_rx) = mpsc::channel(128);
         let (pointer, pointer_rx) = watch::channel(None);
@@ -543,7 +621,7 @@ impl Desk {
             options, events, command_rx, pointer_rx, images, stopped,
         ));
         match &target {
-            RecentTarget::Direct(_) => self.view_status.clear(),
+            RecentTarget::Direct(_) | RecentTarget::Assistance { .. } => self.view_status.clear(),
             RecentTarget::Cloud { .. } => self.cloud_view_status = None,
         }
         self.viewer = Some(ViewHandle {
@@ -563,6 +641,11 @@ impl Desk {
             sequence: 0,
             modifiers: Modifiers::default(),
             settings,
+            stats: None,
+            quality_open: false,
+            quality_error: None,
+            controls_open: false,
+            info_open: false,
             quality_pending: false,
             remote_buttons: [false; 3],
         });
@@ -595,8 +678,9 @@ impl Desk {
                                 ViewEvent::Settings { settings, message } => {
                                     view.settings = settings;
                                     view.quality_pending = false;
-                                    view.detail = message;
+                                    view.quality_error = Some(message);
                                 }
+                                ViewEvent::Stats(stats) => view.stats = Some(stats),
                                 ViewEvent::Detail(detail) => view.detail = detail,
                                 ViewEvent::DesktopSwitching(switching) => {
                                     view.desktop_switching = switching;
@@ -631,7 +715,9 @@ impl Desk {
                         cx.drop_image(image, None);
                     }
                     match view.target {
-                        RecentTarget::Direct(_) => this.view_status = message,
+                        RecentTarget::Direct(_) | RecentTarget::Assistance { .. } => {
+                            this.view_status = message
+                        }
                         RecentTarget::Cloud { device, .. } => {
                             this.cloud_view_status = Some((device, message))
                         }
@@ -646,7 +732,9 @@ impl Desk {
                 let image = image_rx.borrow_and_update().clone();
                 if this
                     .update(cx, |this, cx| {
-                        if let Some(view) = &mut this.viewer {
+                        if let Some(view) = &mut this.viewer
+                            && view.stop.same_channel(&view_stop)
+                        {
                             if let Some(old) = std::mem::replace(&mut view.image, image) {
                                 cx.drop_image(old, None);
                             }
@@ -804,126 +892,116 @@ impl Desk {
     }
 
     fn render_home(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let connecting = self.viewer.is_some();
-        let connected = self.viewer.as_ref().is_some_and(|view| view.active);
-        let view_status = if connected {
-            "会话进行中"
-        } else if connecting {
-            "正在连接"
-        } else {
-            "待连接"
-        };
         let view = self.viewer.as_ref();
+        let connecting = view.is_some();
+        let connected = view.is_some_and(|view| view.active);
+        let desk = cx.weak_entity();
         div()
             .flex()
             .flex_col()
-            .gap_5()
+            .gap_6()
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(pages::heading("远程协助"))
-                    .child(note(
-                        "允许他人连接这台电脑，或发起到另一台设备的远程连接。",
-                        MUTED,
-                    )),
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child("允许他人连接这台电脑，或发起到另一台设备的远程连接。"),
             )
+            .child(self.host_card(cx))
             .child(
-                div()
-                    .flex()
-                    .gap_4()
-                    .items_start()
+                panel()
+                    .relative()
+                    .child(
+                        canvas(
+                            move |bounds, _, cx| {
+                                if let Some(desk) = desk.upgrade() {
+                                    let desk = desk.read(cx);
+                                    let offset = desk.page_scroll.offset().y;
+                                    desk.direct_form_y.set(Some(
+                                        desk.page_scroll.bounds().top() - bounds.top() + offset,
+                                    ));
+                                }
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size(px(1.)),
+                    )
+                    .child(card_title("发起远程连接", Symbol::Outgoing))
+                    .child(field_row(
+                        if self.preferences.cloud_enabled {
+                            "设备 ID 或远程地址"
+                        } else {
+                            "远程地址"
+                        },
+                        Input::new(&self.address).disabled(connecting),
+                    ))
+                    .when_some(view.filter(|view| !view.active), |card, view| {
+                        card.child(note(view.detail.clone(), MUTED))
+                    })
+                    .when(!self.view_status.is_empty(), |card| {
+                        card.child(note(self.view_status.clone(), ALERT))
+                    })
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
                             .flex()
-                            .flex_col()
-                            .gap_4()
+                            .gap_2()
+                            .items_center()
+                            .when(connected, |actions| {
+                                actions.child(
+                                    Button::new("resume-view")
+                                        .primary()
+                                        .label("返回远程会话")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(view) = &mut this.viewer {
+                                                view.visible = true;
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(if let Some(view) = view {
+                                let stop = view.stop.clone();
+                                Button::new("cancel")
+                                    .label(if connected {
+                                        "断开连接"
+                                    } else {
+                                        "取消连接"
+                                    })
+                                    .on_click(move |_, _, _| {
+                                        stop.send_replace(true);
+                                    })
+                            } else {
+                                Button::new("connect")
+                                    .primary()
+                                    .label("连接")
+                                    .flex_1()
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.connect(window, cx)),
+                                    )
+                            })
                             .child(
-                                card("控制远程电脑", view_status, connecting)
-                                    .child(field_row(
-                                        "主机地址",
-                                        Input::new(&self.address).disabled(connecting),
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap_3()
-                                            .child(div().w(px(114.)).child(field_row(
-                                                "UDP 端口",
-                                                Input::new(&self.view_port).disabled(connecting),
-                                            )))
-                                            .child(div().flex_1().child(field_row(
-                                                "访问码",
-                                                Input::new(&self.view_code).disabled(connecting),
-                                            ))),
-                                    )
-                                    .child(self.quality_fields(connecting, cx))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .when(connected, |actions| {
-                                                actions.child(
-                                                    Button::new("resume-view")
-                                                        .primary()
-                                                        .label("返回远程会话")
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            if let Some(view) = &mut this.viewer {
-                                                                view.visible = true;
-                                                            }
-                                                            cx.notify();
-                                                        })),
-                                                )
+                                Button::new("forget")
+                                    .ghost()
+                                    .label("忘记设备")
+                                    .disabled(connecting)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.view_status = this
+                                            .endpoint(cx)
+                                            .and_then(|(host, port)| {
+                                                Store::local()?.forget(&host, port)
                                             })
-                                            .child(if let Some(view) = view {
-                                                let stop = view.stop.clone();
-                                                Button::new("cancel")
-                                                    .label(if connected {
-                                                        "断开"
-                                                    } else {
-                                                        "取消连接"
-                                                    })
-                                                    .on_click(move |_, _, _| {
-                                                        stop.send_replace(true);
-                                                    })
-                                            } else {
-                                                Button::new("connect")
-                                                    .primary()
-                                                    .label("连接")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.connect(cx)
-                                                    }))
-                                            })
-                                            .child(
-                                                Button::new("forget")
-                                                    .label("忘记设备")
-                                                    .disabled(connecting)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.view_status = this
-                                                            .endpoint(cx)
-                                                            .and_then(|(host, port)| {
-                                                                Store::local()?.forget(&host, port)
-                                                            })
-                                                            .map_or_else(
-                                                                |err| err.to_string(),
-                                                                |_| "已忘记该地址的设备指纹".into(),
-                                                            );
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    )
-                                    .when(!self.view_status.is_empty(), |div| {
-                                        div.child(note(self.view_status.clone(), ALERT))
-                                    }),
-                            )
-                            .child(self.recent_devices(cx)),
-                    )
-                    .child(self.host_card(cx)),
+                                            .map_or_else(
+                                                |err| err.to_string(),
+                                                |_| "已忘记该地址的设备指纹".into(),
+                                            );
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
             )
+            .child(self.recent_devices(cx))
     }
 
     fn answer(&mut self, trusted: bool, cx: &mut Context<Self>) {
@@ -936,30 +1014,45 @@ impl Desk {
     }
 
     fn quality_fields(&self, disabled: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        self.quality_inputs(&self.bitrate, self.fps, false, disabled, cx)
+    }
+
+    fn quality_inputs(
+        &self,
+        bitrate: &Entity<InputState>,
+        fps: u32,
+        current_session: bool,
+        disabled: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         div()
             .flex()
             .items_end()
             .gap_3()
             .child(div().w(px(114.)).child(field_row(
                 "码率（Mbps）",
-                Input::new(&self.bitrate).disabled(disabled),
+                Input::new(bitrate).disabled(disabled),
             )))
             .child(
                 div().flex().flex_col().gap_1().child(label("帧率")).child(
                     div()
                         .flex()
                         .gap_2()
-                        .children([30, 60].into_iter().map(|fps| {
-                            let button = Button::new(("fps", fps as usize))
-                                .label(format!("{fps} fps"))
+                        .children([30, 60].into_iter().map(|choice| {
+                            let button = Button::new(("fps", choice as usize))
+                                .label(format!("{choice} fps"))
                                 .disabled(disabled);
-                            let button = if self.fps == fps {
+                            let button = if fps == choice {
                                 button.primary()
                             } else {
                                 button
                             };
                             button.on_click(cx.listener(move |this, _, _, cx| {
-                                this.fps = fps;
+                                if current_session {
+                                    this.session_fps = choice;
+                                } else {
+                                    this.fps = choice;
+                                }
                                 cx.notify();
                             }))
                         })),
@@ -967,7 +1060,12 @@ impl Desk {
             )
     }
 
-    fn render_viewer(&self, view: &ViewHandle, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_viewer(
+        &self,
+        view: &ViewHandle,
+        fullscreen: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let image = (!view.desktop_switching)
             .then(|| view.image.clone())
             .flatten();
@@ -1101,104 +1199,255 @@ impl Desk {
         }
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(rgb(LINE))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(div().text_sm().child(view.target.display()))
-                            .child(note(
-                                format!(
-                                    "{} fps · {:.1} Mbps · {}",
-                                    view.settings.fps,
-                                    f64::from(view.settings.bitrate) / 1_000_000.,
-                                    view.detail
-                                ),
-                                MUTED,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(Button::new("viewer-home").ghost().label("主界面").on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.release_input();
-                                    if window.is_fullscreen() {
-                                        window.toggle_fullscreen();
-                                    }
-                                    if let Some(view) = &mut this.viewer {
-                                        view.visible = false;
+            .when(!fullscreen || view.controls_open, |page| {
+                page.child(
+                    div()
+                        .when(fullscreen, |bar| {
+                            bar.absolute()
+                                .top_2()
+                                .right_3()
+                                .rounded_lg()
+                                .bg(rgb(PANEL))
+                                .occlude()
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(rgb(LINE))
+                        .when(!fullscreen, |bar| {
+                            bar.child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .child(div().text_sm().truncate().child(view.target.display()))
+                                    .child(note(
+                                        if view.desktop_switching {
+                                            "正在切换桌面"
+                                        } else {
+                                            "远程会话"
+                                        },
+                                        MUTED,
+                                    )),
+                            )
+                        })
+                        .when(!fullscreen, |bar| {
+                            bar.child(self.viewer_menu_button(false, cx))
+                        })
+                        .when(view.controls_open, |bar| {
+                            bar.child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("viewer-home")
+                                            .ghost()
+                                            .label("主界面")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.release_input();
+                                                if window.is_fullscreen() {
+                                                    window.toggle_fullscreen();
+                                                }
+                                                if let Some(view) = &mut this.viewer {
+                                                    view.visible = false;
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(view.text, |div| {
+                                        div.child(
+                                            Button::new("text-input")
+                                                .label(if view.text_open {
+                                                    "关闭输入"
+                                                } else {
+                                                    "发送文字"
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    if let Some(view) = &mut this.viewer {
+                                                        view.text_open = !view.text_open;
+                                                    }
+                                                    if this
+                                                        .viewer
+                                                        .as_ref()
+                                                        .is_some_and(|view| view.text_open)
+                                                    {
+                                                        this.committed.update(cx, |input, cx| {
+                                                            input.focus(window, cx)
+                                                        });
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("audio")
+                                            .label(if view.muted {
+                                                "取消静音"
+                                            } else {
+                                                "静音"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(view) = &mut this.viewer {
+                                                    view.muted = !view.muted;
+                                                    let _ = view
+                                                        .commands
+                                                        .try_send(ViewCommand::Mute(view.muted));
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("viewer-quality")
+                                            .label(if view.quality_open {
+                                                "关闭画质"
+                                            } else {
+                                                "画质"
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let Some(view) = &mut this.viewer else {
+                                                    return;
+                                                };
+                                                view.quality_open = !view.quality_open;
+                                                if view.quality_open && !view.quality_pending {
+                                                    this.session_fps = view.settings.fps;
+                                                    let bitrate =
+                                                        (f64::from(view.settings.bitrate)
+                                                            / 1_000_000.)
+                                                            .to_string();
+                                                    this.session_bitrate.update(cx, |input, cx| {
+                                                        input.set_value(bitrate, window, cx)
+                                                    });
+                                                } else if !view.quality_open {
+                                                    this.focus.focus(window);
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("connection-info")
+                                            .label(if view.info_open {
+                                                "隐藏连接信息"
+                                            } else {
+                                                "连接信息"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(view) = &mut this.viewer {
+                                                    view.info_open = !view.info_open;
+                                                    view.controls_open = false;
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("fullscreen")
+                                            .label(if fullscreen {
+                                                "退出全屏"
+                                            } else {
+                                                "进入全屏"
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.release_input();
+                                                if let Some(view) = &mut this.viewer {
+                                                    view.controls_open = false;
+                                                }
+                                                window.toggle_fullscreen();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("disconnect").label("断开").danger().on_click(
+                                            cx.listener(|this, _, _, _| {
+                                                if let Some(view) = &this.viewer {
+                                                    view.stop.send_replace(true);
+                                                }
+                                            }),
+                                        ),
+                                    ),
+                            )
+                        })
+                        .map(|bar| {
+                            if fullscreen {
+                                gpui::deferred(bar).into_any_element()
+                            } else {
+                                bar.into_any_element()
+                            }
+                        }),
+                )
+            })
+            .when(view.quality_open, |page| {
+                page.child(
+                    div()
+                        .flex()
+                        .items_end()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .bg(rgb(PANEL))
+                        .border_b_1()
+                        .border_color(rgb(LINE))
+                        .child(self.quality_inputs(
+                            &self.session_bitrate,
+                            self.session_fps,
+                            true,
+                            view.quality_pending,
+                            cx,
+                        ))
+                        .child(
+                            Button::new("apply-quality")
+                                .label(if view.quality_pending {
+                                    "正在应用"
+                                } else {
+                                    "应用画质"
+                                })
+                                .disabled(view.quality_pending)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    match quality(
+                                        &this.session_bitrate.read(cx).value(),
+                                        this.session_fps,
+                                    ) {
+                                        Ok(settings) => {
+                                            if this.command(ViewCommand::Settings(settings))
+                                                && let Some(view) = &mut this.viewer
+                                            {
+                                                view.quality_pending = true;
+                                                view.quality_error = None;
+                                            }
+                                        }
+                                        Err(error) => {
+                                            if let Some(view) = &mut this.viewer {
+                                                view.quality_error = Some(error.to_string());
+                                            }
+                                        }
                                     }
                                     cx.notify();
-                                }),
-                            ))
-                            .when(view.text, |div| {
-                                div.child(
-                                    Button::new("text-input")
-                                        .label(if view.text_open {
-                                            "关闭输入"
-                                        } else {
-                                            "发送文字"
-                                        })
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            if let Some(view) = &mut this.viewer {
-                                                view.text_open = !view.text_open;
-                                            }
-                                            if this
-                                                .viewer
-                                                .as_ref()
-                                                .is_some_and(|view| view.text_open)
-                                            {
-                                                this.committed.update(cx, |input, cx| {
-                                                    input.focus(window, cx)
-                                                });
-                                            }
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new("audio")
-                                    .label(if view.muted { "取消静音" } else { "静音" })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(view) = &mut this.viewer {
-                                            view.muted = !view.muted;
-                                            let _ = view
-                                                .commands
-                                                .try_send(ViewCommand::Mute(view.muted));
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("fullscreen")
-                                    .label("全屏")
-                                    .on_click(|_, window, _| window.toggle_fullscreen()),
-                            )
-                            .child(Button::new("disconnect").label("断开").danger().on_click(
-                                cx.listener(|this, _, _, _| {
-                                    if let Some(view) = &this.viewer {
-                                        view.stop.send_replace(true);
-                                    }
-                                }),
-                            )),
-                    ),
-            )
+                                })),
+                        )
+                        .when_some(view.quality_error.as_ref(), |panel, message| {
+                            panel.child(note(message.clone(), MUTED))
+                        }),
+                )
+            })
             .child(video)
+            .when(fullscreen, |page| {
+                page.child(
+                    div()
+                        .absolute()
+                        .right_3()
+                        .top(gpui::relative(0.42))
+                        .occlude()
+                        .child(self.viewer_menu_button(true, cx)),
+                )
+            })
             .when(view.text_open, |page| {
                 page.child(
                     div()
@@ -1213,47 +1462,64 @@ impl Desk {
                         )),
                 )
             })
-            .child(
-                div()
-                    .flex()
-                    .items_end()
-                    .justify_between()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(rgb(LINE))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .items_end()
-                            .child(self.quality_fields(view.quality_pending, cx))
-                            .child(
-                                Button::new("apply-quality")
-                                    .label("应用画质")
-                                    .disabled(view.quality_pending)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        match this.quality(cx) {
-                                            Ok(settings) => {
-                                                if this.command(ViewCommand::Settings(settings))
-                                                    && let Some(view) = &mut this.viewer
-                                                {
-                                                    view.quality_pending = true;
-                                                }
-                                            }
-                                            Err(error) => {
-                                                if let Some(view) = &mut this.viewer {
-                                                    view.detail = error.to_string();
-                                                }
-                                            }
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(note("点击画面聚焦键盘", MUTED)),
-            )
+            .when(view.info_open, |page| {
+                page.child(
+                    div()
+                        .absolute()
+                        .top_12()
+                        .left_3()
+                        .rounded_lg()
+                        .bg(gpui::rgba(0x10151be8))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .px_3()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(rgb(LINE))
+                        .child(note(
+                            if view.image.is_none() {
+                                view.detail.clone()
+                            } else if view.detail.starts_with("音频") {
+                                view.detail.clone()
+                            } else {
+                                format!(
+                                    "目标 {} fps · {:.1} Mbps",
+                                    view.settings.fps,
+                                    f64::from(view.settings.bitrate) / 1_000_000.
+                                )
+                            },
+                            MUTED,
+                        ))
+                        .when_some(view.stats.as_ref(), |bar, stats| {
+                            bar.child(note(
+                                format!(
+                                    "解码 {:.1} fps · 接收 {:.1} Mbps · 往返 {} ms",
+                                    stats.decoded_fps, stats.received_mbps, stats.rtt_ms
+                                ),
+                                MUTED,
+                            ))
+                        }),
+                )
+            })
+    }
+
+    fn viewer_menu_button(&self, floating: bool, cx: &mut Context<Self>) -> Button {
+        let button = Button::new("viewer-controls")
+            .label("⋯")
+            .tooltip("远程控制菜单");
+        let button = if floating {
+            button.primary().rounded_full().size(px(44.))
+        } else {
+            button.ghost()
+        };
+        button.on_click(cx.listener(|this, _, _, cx| {
+            this.release_input();
+            if let Some(view) = &mut this.viewer {
+                view.controls_open = !view.controls_open;
+            }
+            cx.notify();
+        }))
     }
 }
 
@@ -1276,7 +1542,8 @@ impl Render for Desk {
                         .as_ref()
                         .filter(|view| view.active && view.visible)
                     {
-                        self.render_viewer(view, cx).into_any_element()
+                        self.render_viewer(view, window.is_fullscreen(), cx)
+                            .into_any_element()
                     } else {
                         self.shell(cx).into_any_element()
                     },
@@ -1330,6 +1597,95 @@ fn titlebar(maximized: bool) -> impl IntoElement {
         .child(control("close", WindowControlArea::Close, "×", 0xb72d3e))
 }
 
+fn quality(bitrate: &str, fps: u32) -> Result<pb::Settings> {
+    let mbps: f64 = bitrate
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("请输入 0.5–50 Mbps 的码率"))?;
+    ensure!((0.5..=50.0).contains(&mbps), "请输入 0.5–50 Mbps 的码率");
+    Ok(pb::Settings {
+        bitrate: (mbps * 1_000_000.0).round() as u32,
+        fps,
+    })
+}
+
+fn direct_endpoint(address: &str, fallback_port: &str) -> Result<(String, u16)> {
+    let address = address.trim();
+    let invalid_address = || anyhow::anyhow!("请输入有效的 IP 地址或主机名");
+    let (host, explicit_port) = if let Some(bracketed) = address.strip_prefix('[') {
+        let (host, suffix) = bracketed.split_once(']').ok_or_else(invalid_address)?;
+        ensure!(
+            host.contains(':') && valid_ipv6(host),
+            "请输入有效的 IPv6 地址"
+        );
+        let explicit = if suffix.is_empty() {
+            None
+        } else {
+            Some(suffix.strip_prefix(':').ok_or_else(invalid_address)?)
+        };
+        (host, explicit)
+    } else if address.bytes().filter(|&byte| byte == b':').count() == 1 {
+        let (host, explicit) = address.split_once(':').expect("one colon");
+        (host, Some(explicit))
+    } else {
+        ensure!(
+            !address.contains(':') || valid_ipv6(address),
+            "请输入有效的 IPv6 地址"
+        );
+        (address, None)
+    };
+    ensure!(
+        !host.is_empty()
+            && !host.contains(|ch: char| ch.is_whitespace()
+                || ch.is_control()
+                || matches!(ch, '/' | '\\' | '[' | ']' | '@' | '?' | '#')),
+        "请输入有效的 IP 地址或主机名"
+    );
+    Ok((
+        host.to_owned(),
+        port(explicit_port.unwrap_or(fallback_port))?,
+    ))
+}
+
+fn valid_ipv6(host: &str) -> bool {
+    let (ip, scope) = host
+        .split_once('%')
+        .map_or((host, None), |(ip, scope)| (ip, Some(scope)));
+    ip.parse::<std::net::Ipv6Addr>().is_ok()
+        && scope.is_none_or(|scope| scope.parse::<u32>().is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::direct_endpoint;
+
+    #[test]
+    fn direct_endpoint_accepts_pasted_ipv4_hostnames_and_ipv6() {
+        for (input, fallback, host, port) in [
+            ("office-pc", "47321", "office-pc", 47321),
+            (" 192.168.1.4:45000 ", "", "192.168.1.4", 45000),
+            ("[2001:db8::1]:44444", "47321", "2001:db8::1", 44444),
+            ("[::1]", "47321", "::1", 47321),
+            ("fe80::4%3", "47321", "fe80::4%3", 47321),
+        ] {
+            assert_eq!(
+                direct_endpoint(input, fallback).unwrap(),
+                (host.to_owned(), port)
+            );
+        }
+        for input in [
+            "tcp://office-pc",
+            "host:0",
+            "host:",
+            "[::1]oops",
+            "::g",
+            "office pc:47321",
+        ] {
+            assert!(direct_endpoint(input, "47321").is_err(), "{input}");
+        }
+    }
+}
+
 fn port(text: &str) -> Result<u16> {
     let port: u16 = text
         .trim()
@@ -1339,33 +1695,184 @@ fn port(text: &str) -> Result<u16> {
     Ok(port)
 }
 
-fn card(title: &'static str, state: &'static str, ready: bool) -> gpui::Stateful<gpui::Div> {
+fn panel() -> gpui::Div {
     div()
-        .id(title)
-        .flex_1()
+        .w_full()
         .min_w_0()
         .flex()
         .flex_col()
         .p_5()
-        .gap_3()
+        .gap_4()
         .bg(rgb(PANEL))
         .border_1()
         .border_color(rgb(LINE))
-        .rounded_xl()
+        .rounded(px(17.))
+}
+
+fn card_title(title: &'static str, icon: Symbol) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
         .child(
             div()
+                .size(px(34.))
+                .flex_none()
+                .rounded_lg()
+                .bg(gpui::rgba(0x89e3cb1c))
                 .flex()
-                .justify_between()
                 .items_center()
-                .mb_1()
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(title),
-                )
-                .child(note(state, if ready { ACCENT } else { MUTED })),
+                .justify_center()
+                .text_color(rgb(ACCENT))
+                .child(symbol(icon, ACCENT)),
         )
+        .child(
+            div()
+                .text_base()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(title),
+        )
+}
+
+#[derive(Clone, Copy)]
+enum Symbol {
+    Incoming,
+    Outgoing,
+    History,
+    Display,
+    Phone,
+    Account,
+    Down,
+    Right,
+    Network,
+    Check,
+    Settings,
+    Info,
+}
+
+fn symbol(icon: Symbol, color: u32) -> impl IntoElement {
+    let lines: &[&[(f32, f32)]] = match icon {
+        Symbol::Incoming => &[
+            &[(3., 4.), (15., 4.), (15., 12.), (3., 12.), (3., 4.)],
+            &[(1., 15.), (17., 15.)],
+            &[(9., 2.), (9., 9.)],
+            &[(6., 7.), (9., 10.), (12., 7.)],
+        ],
+        Symbol::Outgoing => &[&[(6., 5.), (14., 5.), (14., 13.)], &[(14., 5.), (4., 15.)]],
+        Symbol::History => &[
+            &[
+                (3., 8.),
+                (5., 4.),
+                (9., 2.),
+                (13., 3.),
+                (16., 7.),
+                (16., 11.),
+                (13., 15.),
+                (9., 16.),
+                (5., 14.),
+            ],
+            &[(3., 4.), (3., 8.), (7., 8.)],
+            &[(9., 5.), (9., 9.), (12., 11.)],
+        ],
+        Symbol::Display => &[
+            &[(2., 3.), (16., 3.), (16., 12.), (2., 12.), (2., 3.)],
+            &[(9., 12.), (9., 16.)],
+            &[(6., 16.), (12., 16.)],
+        ],
+        Symbol::Phone => &[
+            &[(5., 2.), (13., 2.), (13., 16.), (5., 16.), (5., 2.)],
+            &[(8., 13.), (10., 13.)],
+        ],
+        Symbol::Account => &[
+            &[
+                (9., 2.),
+                (12., 4.),
+                (12., 7.),
+                (9., 9.),
+                (6., 7.),
+                (6., 4.),
+                (9., 2.),
+            ],
+            &[
+                (3., 15.),
+                (4., 12.),
+                (7., 11.),
+                (11., 11.),
+                (14., 12.),
+                (15., 15.),
+            ],
+        ],
+        Symbol::Down => &[&[(5., 7.), (9., 11.), (13., 7.)]],
+        Symbol::Right => &[&[(7., 5.), (11., 9.), (7., 13.)]],
+        Symbol::Network => &[
+            &[
+                (9., 2.),
+                (16., 6.),
+                (16., 12.),
+                (9., 16.),
+                (2., 12.),
+                (2., 6.),
+                (9., 2.),
+            ],
+            &[(2., 6.), (9., 10.), (16., 6.)],
+            &[(9., 10.), (9., 16.)],
+        ],
+        Symbol::Check => &[
+            &[
+                (9., 2.),
+                (15., 5.),
+                (14., 12.),
+                (9., 16.),
+                (4., 12.),
+                (3., 5.),
+                (9., 2.),
+            ],
+            &[(6., 9.), (8., 11.), (12., 7.)],
+        ],
+        Symbol::Settings => &[
+            &[(2., 4.), (16., 4.)],
+            &[(6., 2.), (6., 6.)],
+            &[(2., 9.), (16., 9.)],
+            &[(12., 7.), (12., 11.)],
+            &[(2., 14.), (16., 14.)],
+            &[(8., 12.), (8., 16.)],
+        ],
+        Symbol::Info => &[
+            &[
+                (9., 2.),
+                (14., 4.),
+                (16., 9.),
+                (14., 14.),
+                (9., 16.),
+                (4., 14.),
+                (2., 9.),
+                (4., 4.),
+                (9., 2.),
+            ],
+            &[(9., 8.), (9., 13.)],
+            &[(9., 5.), (9., 6.)],
+        ],
+    };
+    canvas(
+        |bounds, _, _| bounds.origin,
+        move |_, origin, window, _| {
+            let mut path = gpui::PathBuilder::stroke(px(1.35));
+            let to_point = |(x, y)| point(origin.x + px(x), origin.y + px(y));
+            for line in lines {
+                if let Some((&first, rest)) = line.split_first() {
+                    path.move_to(to_point(first));
+                    for &vertex in rest {
+                        path.line_to(to_point(vertex));
+                    }
+                }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, rgb(color));
+            }
+        },
+    )
+    .size(px(18.))
+    .flex_none()
 }
 
 fn note(text: impl Into<SharedString>, color: u32) -> gpui::Div {
