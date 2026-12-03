@@ -1,6 +1,6 @@
 # Same-account peer-to-peer connections
 
-A macOS or Android viewer can connect to a Mac registered to the same cloud account. The Mac must explicitly enable **Allow same-account devices to control this Mac** and have an available, unlocked console with screen recording and input permissions. macOS and Android implement the transport independently. The host forwards QUIC between its selected UDP path and a private loopback Network.framework listener. Android hands its selected UDP socket to Kwik.
+A macOS, Windows, or Android viewer can connect to a macOS or Windows host registered to the same cloud account. The host must explicitly enable same-account access and have an available desktop. macOS requires an unlocked console with screen recording and input permissions. Windows announces presence while hosting is enabled and uses either the signed-in user process or the Windows service. macOS forwards QUIC between its selected UDP path and a private loopback Network.framework listener. Windows hands the nominated socket to Quinn, and Android hands it to Kwik.
 
 ## Signaling API
 
@@ -10,7 +10,7 @@ Use a trusted HTTPS service endpoint. Loopback HTTP is supported for local integ
 |---|---|---|
 | `GET /config` | No body | `200` with `stun_urls`, an array of `stun:host:port` strings |
 | `PUT /device` | `installation_id` | `200` with the associated `device_id` |
-| `PUT /presence` | No body | `204` with a 30-second lease for the bound Mac |
+| `PUT /presence` | No body | `204` with a 30-second lease for the bound host |
 | `DELETE /presence` | No body | `204` after removing this session's lease |
 | `POST /connections` | `target_id`, `offer` | `201` with the invitation |
 | `GET /connections` | No body | `200` with a `connections` array of pending invitations for the bound host session |

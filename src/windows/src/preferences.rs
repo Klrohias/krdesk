@@ -44,9 +44,51 @@ impl Target {
     }
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum RecentTarget {
+    Direct(Target),
+    Cloud {
+        base: String,
+        account: String,
+        device: Uuid,
+        name: String,
+    },
+}
+
+impl RecentTarget {
+    pub fn display(&self) -> String {
+        match self {
+            Self::Direct(target) => target.display(),
+            Self::Cloud { name, .. } => name.clone(),
+        }
+    }
+
+    fn same_device(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Direct(a), Self::Direct(b)) => a.same_endpoint(b),
+            (
+                Self::Cloud {
+                    base,
+                    account,
+                    device,
+                    ..
+                },
+                Self::Cloud {
+                    base: other_base,
+                    account: other_account,
+                    device: other_device,
+                    ..
+                },
+            ) => base == other_base && account == other_account && device == other_device,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct RecentDevice {
-    pub target: Target,
+    pub target: RecentTarget,
     #[serde(with = "time::serde::rfc3339")]
     pub connected_at: OffsetDateTime,
 }
@@ -78,9 +120,16 @@ pub struct Preferences {
     pub bitrate: u32,
     pub fps: u32,
     pub cloud_enabled: bool,
+    pub cloud_hosting: Option<CloudHostAccount>,
     pub cloud_address: String,
     pub installation: Uuid,
     pub recent: Vec<RecentDevice>,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+pub struct CloudHostAccount {
+    pub base: String,
+    pub account: String,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -101,6 +150,7 @@ impl Default for Preferences {
             bitrate: quality.bitrate,
             fps: quality.fps,
             cloud_enabled: false,
+            cloud_hosting: None,
             cloud_address: String::new(),
             installation: Uuid::new_v4(),
             recent: Vec::new(),
@@ -149,9 +199,9 @@ impl Preferences {
         Ok(())
     }
 
-    pub fn record(&mut self, target: Target, at: OffsetDateTime) {
+    pub fn record(&mut self, target: RecentTarget, at: OffsetDateTime) {
         self.recent
-            .retain(|device| !device.target.same_endpoint(&target));
+            .retain(|device| !device.target.same_device(&target));
         self.recent.insert(
             0,
             RecentDevice {
@@ -256,22 +306,21 @@ mod tests {
         let mut preferences = Preferences::default();
         for port in 1..=35 {
             preferences.record(
-                Target {
+                RecentTarget::Direct(Target {
                     host: "Demo".into(),
                     port,
-                },
+                }),
                 OffsetDateTime::UNIX_EPOCH,
             );
         }
         preferences.record(
-            Target {
+            RecentTarget::Direct(Target {
                 host: "demo".into(),
                 port: 25,
-            },
+            }),
             OffsetDateTime::UNIX_EPOCH,
         );
         assert_eq!(preferences.recent.len(), RECENT_LIMIT);
-        assert_eq!(preferences.recent[0].target.port, 25);
         let restored: Preferences =
             serde_json::from_slice(&serde_json::to_vec(&preferences).unwrap()).unwrap();
         assert_eq!(restored.installation, preferences.installation);

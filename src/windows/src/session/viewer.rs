@@ -16,6 +16,7 @@ use tokio::{
 
 use super::{FEATURES, close, result_name, send, settings_from};
 use crate::{
+    p2p::{self, Credentials},
     platform::{
         audio::Player,
         video::{Decoder, MediaFoundation},
@@ -28,10 +29,19 @@ use crate::{
 };
 
 pub struct ViewerOptions {
-    pub host: String,
-    pub port: u16,
-    pub access_code: String,
+    pub target: ViewerTarget,
     pub settings: pb::Settings,
+}
+
+pub enum ViewerTarget {
+    Direct {
+        target: crate::preferences::Target,
+        access_code: String,
+    },
+    Cloud {
+        credentials: Credentials,
+        device: uuid::Uuid,
+    },
 }
 
 pub enum ViewEvent {
@@ -68,34 +78,38 @@ pub async fn viewer(
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let connect = async {
-        let store = transport::Store::local()?;
-        let known = store.pin(&options.host, options.port)?;
-        let pin = if let Some(pin) = known {
-            pin
-        } else {
-            let probe = transport::dial(&options.host, options.port, None).await?;
-            let pin = probe.pin;
-            drop(probe);
-            let (answer, approved) = oneshot::channel();
-            events
-                .send(ViewEvent::Trust {
-                    fingerprint: pin.display(),
-                    answer,
+        let (peer, auth) = match options.target {
+            ViewerTarget::Cloud {
+                credentials,
+                device,
+            } => {
+                p2p::dial(credentials, device, |message| {
+                    let _ = events.send(ViewEvent::Detail(message.to_owned()));
                 })
-                .map_err(|_| anyhow!("窗口已关闭"))?;
-            if !approved.await.unwrap_or(false) {
-                return Ok(None);
+                .await?
             }
-            pin
+            ViewerTarget::Direct {
+                target,
+                access_code,
+            } => {
+                let Some(peer) = dial_direct(&target, &events).await? else {
+                    return Ok(None);
+                };
+                (
+                    peer,
+                    pb::Authentication {
+                        code: access_code,
+                        ..Default::default()
+                    },
+                )
+            }
         };
-        let peer = transport::dial(&options.host, options.port, Some(pin)).await?;
-        if known.is_none() {
-            store.remember(&options.host, options.port, pin)?;
-        }
-        let (stream, control, features, settings) =
-            time::timeout(HANDSHAKE, authenticate(&peer.connection, &options))
-                .await
-                .context("UDP/QUIC 握手已完成，但主机未及时回应接入验证")??;
+        let (stream, control, features, settings) = time::timeout(
+            HANDSHAKE,
+            authenticate(&peer.connection, options.settings, auth),
+        )
+        .await
+        .context("UDP/QUIC 握手已完成，但主机未及时回应接入验证")??;
         Ok::<_, anyhow::Error>(Some((peer, stream, control, features, settings)))
     };
     let ready = tokio::select! { _ = stop.changed() => return Ok(()), result = connect => result? };
@@ -129,9 +143,41 @@ pub async fn viewer(
     result
 }
 
+async fn dial_direct(
+    target: &crate::preferences::Target,
+    events: &Events,
+) -> Result<Option<transport::Peer>> {
+    let store = transport::Store::local()?;
+    let known = store.pin(&target.host, target.port)?;
+    let pin = if let Some(pin) = known {
+        pin
+    } else {
+        let probe = transport::dial(&target.host, target.port, None).await?;
+        let pin = probe.pin;
+        drop(probe);
+        let (answer, approved) = oneshot::channel();
+        events
+            .send(ViewEvent::Trust {
+                fingerprint: pin.display(),
+                answer,
+            })
+            .map_err(|_| anyhow!("窗口已关闭"))?;
+        if !approved.await.unwrap_or(false) {
+            return Ok(None);
+        }
+        pin
+    };
+    let peer = transport::dial(&target.host, target.port, Some(pin)).await?;
+    if known.is_none() {
+        store.remember(&target.host, target.port, pin)?;
+    }
+    Ok(Some(peer))
+}
+
 async fn authenticate(
     connection: &quinn::Connection,
-    options: &ViewerOptions,
+    settings: pb::Settings,
+    auth: pb::Authentication,
 ) -> Result<(quinn::SendStream, Control, Vec<String>, pb::Settings)> {
     let (mut stream, recv) = connection.open_bi().await?;
     stream.set_priority(10)?;
@@ -142,7 +188,7 @@ async fn authenticate(
         ControlType::Hello,
         &pb::Hello {
             codecs: vec![pb::Codec::H264 as i32],
-            settings: Some(options.settings),
+            settings: Some(settings),
             features: FEATURES.into_iter().map(str::to_owned).collect(),
         },
     )
@@ -166,14 +212,7 @@ async fn authenticate(
         welcome.desktop() == pb::Desktop::Available,
         "主机桌面不可用"
     );
-    send(
-        &mut stream,
-        ControlType::Authenticate,
-        &pb::Authentication {
-            code: options.access_code.clone(),
-        },
-    )
-    .await?;
+    send(&mut stream, ControlType::Authenticate, &auth).await?;
     let record = control.required().await?;
     ensure!(record.kind == ControlType::AuthResult, "期望 AuthResult");
     let reply = record.decode::<pb::Reply>()?;

@@ -92,4 +92,4 @@ Missing, expired, or revoked tokens receive `401 unauthorized` with the `WWW-Aut
 
 ## Same-account remote connections
 
-macOS and Android can use the device list to initiate a same-account connection. The host authenticates a one-time connection invitation before accepting desktop input or sending media. See the [P2P protocol](p2p.md) and the [connection architecture](connection-architecture.md).
+macOS, Windows, and Android can use the device list to initiate a same-account connection to a macOS or Windows host. The host authenticates a one-time connection invitation before accepting desktop input or sending media. See the [P2P protocol](p2p.md) and the [connection architecture](connection-architecture.md).

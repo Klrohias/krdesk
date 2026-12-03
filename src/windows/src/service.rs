@@ -40,6 +40,7 @@ use windows::{
 
 use crate::{
     auth::{CodeMode, Gate, ServiceCode},
+    p2p::Credentials,
     platform::desktop::Scope,
     session,
     transport::Store,
@@ -59,6 +60,8 @@ struct Config {
     profile: Profile,
     operator: String,
     enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cloud: Option<Credentials>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -83,7 +86,7 @@ impl Config {
     fn read(root: &Path) -> Result<Self> {
         let path = root.join(CONFIG);
         ensure!(
-            fs::metadata(&path)?.len() <= 4096,
+            fs::metadata(&path)?.len() <= 8192,
             "Windows 服务配置文件过大"
         );
         let config: Self = serde_json::from_slice(&fs::read(path)?)?;
@@ -262,9 +265,11 @@ fn supervise(status: SERVICE_STATUS_HANDLE) -> Result<()> {
                             Command::Disable => set_access(&root, &mut config, &mut active, None)
                                 .map(|()| firewall_error = sync_access_firewall(&root, &config)),
                             Command::Disconnect => active.as_ref().map_or(Ok(()), Worker::disconnect),
+                            Command::SetCloud(cloud) => set_cloud(&root, &mut config, cloud),
                         };
                         let mut snapshot = active.as_ref().map(Worker::snapshot).unwrap_or_default();
                         snapshot.enabled = config.enabled;
+                        snapshot.cloud_configured = config.cloud.is_some();
                         snapshot.firewall_error.clone_from(&firewall_error);
                         if snapshot.detail.is_empty() && !snapshot.ready && snapshot.enabled {
                             snapshot.detail.clone_from(&detail);
@@ -310,10 +315,25 @@ fn set_access(
         enabled: profile.is_some(),
         profile: profile.unwrap_or_else(|| config.profile.clone()),
         operator: config.operator.clone(),
+        cloud: config.cloud.clone(),
     };
     install::write_config(root, &next)?;
     worker.take();
     *config = next;
+    Ok(())
+}
+
+fn set_cloud(root: &Path, config: &mut Config, cloud: Option<Credentials>) -> Result<()> {
+    if let Some(credentials) = &cloud {
+        credentials.validate()?;
+    }
+    if config.cloud != cloud {
+        let previous = std::mem::replace(&mut config.cloud, cloud);
+        if let Err(error) = install::write_config(root, config) {
+            config.cloud = previous;
+            return Err(error);
+        }
+    }
     Ok(())
 }
 
@@ -497,14 +517,18 @@ fn worker(session_id: u32, nonce: Uuid) -> Result<()> {
         .enable_all()
         .build()?;
     let (stop, receiver) = watch::channel(false);
+    let (cloud, cloud_changes) = watch::channel(config.cloud);
     let (events, mut incoming) = mpsc::unbounded_channel();
     let state_name = worker_state_name(nonce);
     let result = runtime.block_on(async {
         let profile = config.profile;
         let gate = Gate::service(profile.mode, profile.code);
-        let mut host = tokio::spawn(session::run_host(profile.port, identity, gate, Scope::Console, events, receiver));
+        let mut host = tokio::spawn(session::run_host(profile.port, identity, gate, Scope::Console, cloud_changes, events, receiver));
         let mut state = Snapshot::default();
         let mut disconnect = None::<watch::Sender<bool>>;
+        let mut clock = tokio::time::interval(Duration::from_millis(100));
+        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut next_cloud_read = tokio::time::Instant::now();
         loop {
             tokio::select! {
                 result = &mut host => return result?,
@@ -527,12 +551,19 @@ fn worker(session_id: u32, nonce: Uuid) -> Result<()> {
                             session::HostEvent::Detail(detail) => state.detail = detail,
                             session::HostEvent::InputStatus(error) => state.input_error = error,
                             session::HostEvent::NetworkCheck(check) => state.network_check = Some(check),
+                            session::HostEvent::CloudStatus { online, error } => {
+                                if (state.cloud_online, &state.cloud_error) == (online, &error) {
+                                    continue;
+                                }
+                                state.cloud_online = online;
+                                state.cloud_error = error;
+                            }
                         }
                         install::write_protected(&root, &state_name, &serde_json::to_vec(&state)?)?;
                     }
                     None => return host.await?,
                 },
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                _ = clock.tick() => {
                     if unsafe { WaitForSingleObject(disconnect_event.0, 0) } == WAIT_OBJECT_0
                         && let Some(disconnect) = &disconnect {
                         disconnect.send_replace(true);
@@ -540,6 +571,15 @@ fn worker(session_id: u32, nonce: Uuid) -> Result<()> {
                     if unsafe { WaitForSingleObject(event.0, 0) } == WAIT_OBJECT_0 || unsafe { WTSGetActiveConsoleSessionId() } != current {
                         stop.send_replace(true);
                         return host.await?;
+                    }
+                    if tokio::time::Instant::now() >= next_cloud_read {
+                        next_cloud_read = tokio::time::Instant::now() + Duration::from_millis(500);
+                        let latest = Config::read(&root).ok().and_then(|config| config.cloud);
+                        cloud.send_if_modified(|current| {
+                            if *current == latest { return false; }
+                            *current = latest;
+                            true
+                        });
                     }
                 }
             }

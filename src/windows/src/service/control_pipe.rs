@@ -32,6 +32,7 @@ pub enum Command {
     Enable(Profile),
     Disable,
     Disconnect,
+    SetCloud(Option<crate::p2p::Credentials>),
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +49,12 @@ pub struct Snapshot {
     pub firewall_error: Option<String>,
     #[serde(default)]
     pub input_error: Option<String>,
+    #[serde(default)]
+    pub cloud_configured: bool,
+    #[serde(default)]
+    pub cloud_online: bool,
+    #[serde(default)]
+    pub cloud_error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

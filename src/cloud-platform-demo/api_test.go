@@ -119,6 +119,10 @@ func TestDeviceOwnershipAndRegistrationLifecycle(t *testing.T) {
 	}
 	request("PUT", signal+"/device", viewerSession.Token, `{"installation_id":"`+first.InstallationID+`"}`, 409, nil)
 	request("PUT", signal+"/presence", viewerSession.Token, "", 403, nil)
+	request("PUT", api+"/devices/installations/"+viewer.InstallationID, viewerSession.Token,
+		`{"name":"Windows host","platform":"windows"}`, 200, &viewer)
+	request("PUT", signal+"/presence", viewerSession.Token, "", 204, nil)
+	request("DELETE", signal+"/presence", viewerSession.Token, "", 204, nil)
 	request("PUT", signal+"/presence", owner, "", 204, nil)
 	for _, record := range list(owner) {
 		if record.P2PAvailable != (record.ID == first.ID) {

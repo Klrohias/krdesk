@@ -24,10 +24,11 @@ use tokio::{
 
 use crate::{
     auth::{self, CodeMode},
+    p2p::Credentials,
     platform::tray::{Action as TrayAction, Tray},
-    preferences::{self, HostMode, Preferences, Target},
+    preferences::{self, HostMode, Preferences, RecentTarget, Target},
     service,
-    session::{self, HostEvent, HostOptions, ViewCommand, ViewEvent, ViewerOptions},
+    session::{self, HostEvent, HostOptions, ViewCommand, ViewEvent, ViewerOptions, ViewerTarget},
     transport::Store,
     wire::{
         DEFAULT_PORT,
@@ -123,6 +124,9 @@ fn field(
 
 struct HostHandle {
     stop: watch::Sender<bool>,
+    cloud: watch::Sender<Option<Credentials>>,
+    cloud_online: bool,
+    cloud_error: Option<String>,
     finished: watch::Receiver<bool>,
     disconnect: Option<watch::Sender<bool>>,
     connected: bool,
@@ -136,7 +140,7 @@ struct ViewHandle {
     stop: watch::Sender<bool>,
     commands: mpsc::Sender<ViewCommand>,
     pointer: watch::Sender<Option<pb::Pointer>>,
-    target: Target,
+    target: RecentTarget,
     trust: Option<(String, oneshot::Sender<bool>)>,
     active: bool,
     visible: bool,
@@ -180,6 +184,7 @@ struct Desk {
     viewer: Option<ViewHandle>,
     host_status: String,
     view_status: String,
+    cloud_view_status: Option<(uuid::Uuid, String)>,
     viewport: Rc<Cell<Option<Bounds<Pixels>>>>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -201,6 +206,7 @@ impl Desk {
             this.restore_cloud(cx);
         });
         Self::observe_service(runtime.clone(), cx);
+        Self::observe_cloud(cx);
         let focus = cx.focus_handle();
         let committed = field(window, cx, "", "输入要发送的文字", false);
         let view_code = field(window, cx, "", "主机显示的访问码", true);
@@ -322,6 +328,7 @@ impl Desk {
             viewer: None,
             host_status: String::new(),
             view_status: String::new(),
+            cloud_view_status: None,
             viewport: Rc::new(Cell::new(None)),
             _subscriptions: subscriptions,
         }
@@ -363,10 +370,16 @@ impl Desk {
                 let (stop, stopped) = watch::channel(false);
                 let (events, mut incoming) = mpsc::unbounded_channel();
                 let (completed, finished) = watch::channel(false);
-                let task = self.runtime.spawn(session::host(options, events, stopped));
+                let (cloud, cloud_changes) = watch::channel(self.host_cloud_credentials());
+                let task =
+                    self.runtime
+                        .spawn(session::host(options, cloud_changes, events, stopped));
                 self.host_status.clear();
                 self.host = Some(HostHandle {
                     stop,
+                    cloud,
+                    cloud_online: false,
+                    cloud_error: None,
                     finished,
                     disconnect: None,
                     connected: false,
@@ -400,6 +413,10 @@ impl Desk {
                                         HostEvent::Detail(detail) => host.detail = detail,
                                         HostEvent::InputStatus(error) => host.input_error = error,
                                         HostEvent::NetworkCheck(_) => {}
+                                        HostEvent::CloudStatus { online, error } => {
+                                            host.cloud_online = online;
+                                            host.cloud_error = error;
+                                        }
                                     }
                                     this.update_tray();
                                     cx.notify();
@@ -482,39 +499,53 @@ impl Desk {
     }
 
     fn connect(&mut self, cx: &mut Context<Self>) {
-        let options = (|| -> Result<_> {
+        let direct = (|| -> Result<_> {
             let (host, port) = self.endpoint(cx)?;
             let access_code = self.view_code.read(cx).value().to_string();
             ensure!(auth::valid_code(&access_code), "请输入有效的主机访问码");
-            Ok(ViewerOptions {
-                host,
-                port,
-                access_code,
-                settings: self.quality(cx)?,
-            })
+            let target = Target { host, port };
+            Ok((
+                ViewerOptions {
+                    target: ViewerTarget::Direct {
+                        target: target.clone(),
+                        access_code,
+                    },
+                    settings: self.quality(cx)?,
+                },
+                RecentTarget::Direct(target),
+            ))
         })();
-        let options = match options {
-            Ok(options) => options,
+        match direct {
+            Ok((options, target)) => self.start_viewer(options, target, cx),
             Err(error) => {
                 self.view_status = error.to_string();
                 cx.notify();
-                return;
             }
-        };
+        }
+    }
+
+    fn start_viewer(
+        &mut self,
+        options: ViewerOptions,
+        target: RecentTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if self.viewer.is_some() {
+            return;
+        }
         let (stop, stopped) = watch::channel(false);
         let (events, mut incoming) = mpsc::unbounded_channel();
         let (commands, command_rx) = mpsc::channel(128);
         let (pointer, pointer_rx) = watch::channel(None);
         let (images, mut image_rx) = watch::channel(None);
         let settings = options.settings;
-        let target = Target {
-            host: options.host.clone(),
-            port: options.port,
-        };
         let task = self.runtime.spawn(session::viewer(
             options, events, command_rx, pointer_rx, images, stopped,
         ));
-        self.view_status.clear();
+        match &target {
+            RecentTarget::Direct(_) => self.view_status.clear(),
+            RecentTarget::Cloud { .. } => self.cloud_view_status = None,
+        }
         self.viewer = Some(ViewHandle {
             stop,
             commands,
@@ -591,13 +622,21 @@ impl Desk {
                 }
             });
             let _ = this.update(cx, |this, cx| {
-                if let Some(image) = this.viewer.take().and_then(|view| view.image) {
-                    cx.drop_image(image, None);
-                }
                 this.viewport.set(None);
-                this.view_status = status
+                let message = status
                     .err()
                     .map_or_else(|| "连接已结束".to_owned(), |error| format!("{error:#}"));
+                if let Some(view) = this.viewer.take() {
+                    if let Some(image) = view.image {
+                        cx.drop_image(image, None);
+                    }
+                    match view.target {
+                        RecentTarget::Direct(_) => this.view_status = message,
+                        RecentTarget::Cloud { device, .. } => {
+                            this.cloud_view_status = Some((device, message))
+                        }
+                    }
+                }
                 cx.notify();
             });
         })
@@ -796,80 +835,92 @@ impl Desk {
                     .gap_4()
                     .items_start()
                     .child(
-                        card("控制远程电脑", view_status, connecting)
-                            .child(field_row(
-                                "主机地址",
-                                Input::new(&self.address).disabled(connecting),
-                            ))
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
                             .child(
-                                div()
-                                    .flex()
-                                    .gap_3()
-                                    .child(div().w(px(114.)).child(field_row(
-                                        "UDP 端口",
-                                        Input::new(&self.view_port).disabled(connecting),
-                                    )))
-                                    .child(div().flex_1().child(field_row(
-                                        "访问码",
-                                        Input::new(&self.view_code).disabled(connecting),
-                                    ))),
-                            )
-                            .child(self.quality_fields(connecting, cx))
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .when(connected, |actions| {
-                                        actions.child(
-                                            Button::new("resume-view")
-                                                .primary()
-                                                .label("返回远程会话")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    if let Some(view) = &mut this.viewer {
-                                                        view.visible = true;
-                                                    }
-                                                    cx.notify();
-                                                })),
-                                        )
-                                    })
-                                    .child(if let Some(view) = view {
-                                        let stop = view.stop.clone();
-                                        Button::new("cancel")
-                                            .label(if connected {
-                                                "断开"
-                                            } else {
-                                                "取消连接"
-                                            })
-                                            .on_click(move |_, _, _| {
-                                                stop.send_replace(true);
-                                            })
-                                    } else {
-                                        Button::new("connect").primary().label("连接").on_click(
-                                            cx.listener(|this, _, _, cx| this.connect(cx)),
-                                        )
-                                    })
+                                card("控制远程电脑", view_status, connecting)
+                                    .child(field_row(
+                                        "主机地址",
+                                        Input::new(&self.address).disabled(connecting),
+                                    ))
                                     .child(
-                                        Button::new("forget")
-                                            .label("忘记设备")
-                                            .disabled(connecting)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.view_status = this
-                                                    .endpoint(cx)
-                                                    .and_then(|(host, port)| {
-                                                        Store::local()?.forget(&host, port)
+                                        div()
+                                            .flex()
+                                            .gap_3()
+                                            .child(div().w(px(114.)).child(field_row(
+                                                "UDP 端口",
+                                                Input::new(&self.view_port).disabled(connecting),
+                                            )))
+                                            .child(div().flex_1().child(field_row(
+                                                "访问码",
+                                                Input::new(&self.view_code).disabled(connecting),
+                                            ))),
+                                    )
+                                    .child(self.quality_fields(connecting, cx))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .when(connected, |actions| {
+                                                actions.child(
+                                                    Button::new("resume-view")
+                                                        .primary()
+                                                        .label("返回远程会话")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if let Some(view) = &mut this.viewer {
+                                                                view.visible = true;
+                                                            }
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                            })
+                                            .child(if let Some(view) = view {
+                                                let stop = view.stop.clone();
+                                                Button::new("cancel")
+                                                    .label(if connected {
+                                                        "断开"
+                                                    } else {
+                                                        "取消连接"
                                                     })
-                                                    .map_or_else(
-                                                        |err| err.to_string(),
-                                                        |_| "已忘记该地址的设备指纹".into(),
-                                                    );
-                                                cx.notify();
-                                            })),
-                                    ),
+                                                    .on_click(move |_, _, _| {
+                                                        stop.send_replace(true);
+                                                    })
+                                            } else {
+                                                Button::new("connect")
+                                                    .primary()
+                                                    .label("连接")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.connect(cx)
+                                                    }))
+                                            })
+                                            .child(
+                                                Button::new("forget")
+                                                    .label("忘记设备")
+                                                    .disabled(connecting)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.view_status = this
+                                                            .endpoint(cx)
+                                                            .and_then(|(host, port)| {
+                                                                Store::local()?.forget(&host, port)
+                                                            })
+                                                            .map_or_else(
+                                                                |err| err.to_string(),
+                                                                |_| "已忘记该地址的设备指纹".into(),
+                                                            );
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                    .when(!self.view_status.is_empty(), |div| {
+                                        div.child(note(self.view_status.clone(), ALERT))
+                                    }),
                             )
-                            .when(!self.view_status.is_empty(), |div| {
-                                div.child(note(self.view_status.clone(), ALERT))
-                            }),
+                            .child(self.recent_devices(cx)),
                     )
                     .child(self.host_card(cx)),
             )

@@ -6,7 +6,10 @@ use reqwest::Url;
 use uuid::Uuid;
 
 use super::*;
-use crate::cloud::{self, Api, Device, Session};
+use crate::{
+    cloud::{self, Api, Device, Session},
+    preferences::CloudHostAccount,
+};
 
 const SIDEBAR: u32 = 0x171c21;
 const SELECTED: u32 = 0x263841;
@@ -14,7 +17,7 @@ const SELECTED: u32 = 0x263841;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Destination {
     Assistance,
-    Devices,
+    Device(Uuid),
     Settings,
 }
 
@@ -22,7 +25,7 @@ impl Destination {
     fn title(self) -> &'static str {
         match self {
             Self::Assistance => "远程协助",
-            Self::Devices => "设备列表",
+            Self::Device(_) => "设备详情",
             Self::Settings => "设置",
         }
     }
@@ -46,6 +49,10 @@ pub(super) struct CloudState {
     busy: bool,
     error: Option<String>,
     expiry: Option<gpui::Task<()>>,
+    expanded: bool,
+    device_revision: u64,
+    service_cloud: Option<Option<Credentials>>,
+    service_cloud_error: Option<String>,
 }
 
 impl CloudState {
@@ -72,6 +79,10 @@ impl CloudState {
             busy: false,
             error: None,
             expiry: None,
+            expanded: true,
+            device_revision: 0,
+            service_cloud: None,
+            service_cloud_error: None,
         }
     }
 }
@@ -80,7 +91,7 @@ impl Desk {
     pub(super) fn shell(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match self.destination {
             Destination::Assistance => self.render_home(cx).into_any_element(),
-            Destination::Devices => self.devices_page(cx).into_any_element(),
+            Destination::Device(id) => self.device_page(id, cx).into_any_element(),
             Destination::Settings => self.settings_page(cx).into_any_element(),
         };
         div()
@@ -141,46 +152,44 @@ impl Desk {
                             .font_weight(gpui::FontWeight::BOLD)
                             .child("krdesk"),
                     )
+                    .min_h_0()
+                    .child(self.device_navigation(cx))
                     .children(
-                        [
-                            Destination::Assistance,
-                            Destination::Devices,
-                            Destination::Settings,
-                        ]
-                        .into_iter()
-                        .map(|destination| {
-                            let selected = destination == self.destination;
-                            div()
-                                .id(destination.title())
-                                .h(px(42.))
-                                .px_3()
-                                .flex()
-                                .gap_3()
-                                .items_center()
-                                .rounded_lg()
-                                .cursor_pointer()
-                                .bg(rgb(if selected { SELECTED } else { SIDEBAR }))
-                                .hover(|style| style.bg(rgb(SELECTED)))
-                                .text_color(rgb(if selected { ACCENT } else { TEXT }))
-                                .child(nav_icon(destination, if selected { ACCENT } else { MUTED }))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(if selected {
-                                            gpui::FontWeight::SEMIBOLD
-                                        } else {
-                                            gpui::FontWeight::NORMAL
-                                        })
-                                        .child(destination.title()),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.destination = destination;
-                                    if destination == Destination::Devices {
-                                        this.refresh_cloud(cx);
-                                    }
-                                    cx.notify();
-                                }))
-                        }),
+                        [Destination::Assistance, Destination::Settings]
+                            .into_iter()
+                            .map(|destination| {
+                                let selected = destination == self.destination;
+                                div()
+                                    .id(destination.title())
+                                    .h(px(42.))
+                                    .px_3()
+                                    .flex()
+                                    .gap_3()
+                                    .items_center()
+                                    .rounded_lg()
+                                    .cursor_pointer()
+                                    .bg(rgb(if selected { SELECTED } else { SIDEBAR }))
+                                    .hover(|style| style.bg(rgb(SELECTED)))
+                                    .text_color(rgb(if selected { ACCENT } else { TEXT }))
+                                    .child(nav_icon(
+                                        destination,
+                                        if selected { ACCENT } else { MUTED },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(if selected {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .child(destination.title()),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.destination = destination;
+                                        cx.notify();
+                                    }))
+                            }),
                     ),
             )
             .when(self.cloud_endpoint().is_some(), |sidebar| {
@@ -237,43 +246,191 @@ impl Desk {
             })
     }
 
-    fn devices_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let signed_in = self.cloud_endpoint().is_some() && self.cloud.session.is_some();
+    fn device_navigation(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
-            .gap_5()
-            .child(heading("设备列表"))
-            .when(signed_in, |content| content.child(self.cloud_devices(cx)))
+            .min_h_0()
             .child(
-                section("最近连接")
-                    .when(self.preferences.recent.is_empty(), |card| {
-                        card.child(note("首次成功发起远程连接后，设备会显示在这里。", MUTED))
-                    })
-                    .children(
-                        self.preferences
-                            .recent
-                            .iter()
-                            .enumerate()
-                            .map(|(index, device)| {
-                                let target = device.target.clone();
-                                row(index)
-                                    .child(nav_icon(Destination::Assistance, MUTED))
-                                    .child(row_label(target.display(), device.time_label()))
-                                    .child(
-                                        Button::new(("connect-recent", index))
-                                            .label("连接")
-                                            .disabled(self.viewer.is_some())
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.prepare_recent(&target, window, cx)
-                                            })),
-                                    )
-                            }),
-                    ),
+                div()
+                    .id("my-devices")
+                    .h(px(42.))
+                    .flex_none()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(SELECTED)))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("我的设备"),
+                    )
+                    .child(note(if self.cloud.expanded { "▾" } else { "▸" }, MUTED))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cloud.expanded = !this.cloud.expanded;
+                        if this.cloud.expanded {
+                            this.refresh_cloud(cx);
+                        }
+                        cx.notify();
+                    })),
             )
-            .when(!self.preferences_status.is_empty(), |content| {
-                content.child(note(self.preferences_status.clone(), ALERT))
+            .when(self.cloud.expanded, |section| {
+                section.child(
+                    div()
+                        .id("my-device-list")
+                        .min_h_0()
+                        .max_h(px(340.))
+                        .overflow_y_scroll()
+                        .when(self.cloud.session.is_none(), |list| {
+                            let configured = self.cloud_endpoint().is_some();
+                            list.child(
+                                div()
+                                    .id("set-up-devices")
+                                    .ml_2()
+                                    .px_3()
+                                    .py_2()
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(SELECTED)))
+                                    .child(if configured {
+                                        "登录云平台"
+                                    } else {
+                                        "设置云平台"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if configured {
+                                            this.cloud.account_open = true;
+                                        } else {
+                                            this.destination = Destination::Settings;
+                                            this.settings_tab = SettingsTab::Advanced;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .when(
+                            self.cloud.session.is_some() && self.cloud.devices.is_empty(),
+                            |list| {
+                                list.child(div().ml_2().px_3().py_2().child(note(
+                                    if self.cloud.busy {
+                                        "正在读取设备"
+                                    } else if self.cloud.error.is_some() {
+                                        "设备列表暂不可用"
+                                    } else {
+                                        "暂无设备"
+                                    },
+                                    MUTED,
+                                )))
+                            },
+                        )
+                        .children(self.cloud.devices.iter().map(|device| {
+                            let id = device.id;
+                            let destination = Destination::Device(id);
+                            let selected = self.destination == destination;
+                            let local = device.installation_id == self.preferences.installation;
+                            div()
+                                .id(SharedString::from(format!("cloud-device-{id}")))
+                                .ml_2()
+                                .px_3()
+                                .h(px(36.))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .when(selected, |item| item.bg(rgb(SELECTED)))
+                                .hover(|style| style.bg(rgb(SELECTED)))
+                                .text_color(rgb(if selected { ACCENT } else { TEXT }))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .size(px(6.))
+                                        .rounded_full()
+                                        .bg(rgb(if device.p2p_available { ACCENT } else { MUTED })),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .text_sm()
+                                        .truncate()
+                                        .child(device.name.clone()),
+                                )
+                                .when(local, |item| item.child(note("本机", MUTED)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.destination = destination;
+                                    this.refresh_cloud(cx);
+                                    cx.notify();
+                                }))
+                        })),
+                )
             })
+    }
+
+    pub(super) fn recent_devices(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut recent = self
+            .preferences
+            .recent
+            .iter()
+            .filter(|recent| self.visible_recent(&recent.target))
+            .peekable();
+        section("最近连接")
+            .when(recent.peek().is_none(), |card| {
+                card.child(note("暂无最近连接", MUTED))
+            })
+            .children(recent.enumerate().map(|(index, recent)| {
+                let target = recent.target.clone();
+                let (action, detail) = match &target {
+                    RecentTarget::Direct(_) => ("连接", recent.time_label()),
+                    RecentTarget::Cloud { .. } => {
+                        ("查看设备", format!("云设备 · {}", recent.time_label()))
+                    }
+                };
+                row(index)
+                    .child(nav_icon(Destination::Assistance, MUTED))
+                    .child(row_label(target.display(), detail))
+                    .child(
+                        Button::new(("connect-recent", index))
+                            .label(action)
+                            .disabled(
+                                matches!(target, RecentTarget::Direct(_)) && self.viewer.is_some(),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| match &target {
+                                RecentTarget::Direct(target) => {
+                                    this.prepare_recent(target, window, cx)
+                                }
+                                RecentTarget::Cloud { device, .. } => {
+                                    this.destination = Destination::Device(*device);
+                                    this.refresh_cloud(cx);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+            }))
+            .when(!self.preferences_status.is_empty(), |card| {
+                card.child(note(self.preferences_status.clone(), MUTED))
+            })
+    }
+
+    fn visible_recent(&self, target: &RecentTarget) -> bool {
+        match target {
+            RecentTarget::Direct(_) => true,
+            RecentTarget::Cloud { base, account, .. } => {
+                self.cloud
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.account.username == *account)
+                    && self
+                        .cloud_endpoint()
+                        .is_some_and(|endpoint| endpoint.as_str() == base)
+            }
+        }
     }
 
     fn prepare_recent(&mut self, target: &Target, window: &mut Window, cx: &mut Context<Self>) {
@@ -297,66 +454,107 @@ impl Desk {
         cx.notify();
     }
 
-    fn cloud_devices(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        section("云平台设备")
+    fn device_page(&self, id: Uuid, cx: &mut Context<Self>) -> impl IntoElement {
+        let device = self.cloud.devices.iter().find(|device| device.id == id);
+        let Some(device) = device else {
+            return div()
+                .flex()
+                .flex_col()
+                .gap_5()
+                .child(heading("设备详情"))
+                .child(
+                    section("设备不可用")
+                        .child(note("请刷新列表以确认设备仍登记在当前账号下。", MUTED))
+                        .child(self.refresh_button(cx)),
+                )
+                .when_some(self.cloud.error.clone(), |page, error| {
+                    page.child(note(error, ALERT))
+                });
+        };
+        let name = device.name.clone();
+        let local = device.installation_id == self.preferences.installation;
+        let view = self.viewer.as_ref().filter(|view| {
+            matches!(&view.target,
+            RecentTarget::Cloud { device, .. } if *device == id)
+        });
+        let online = if local {
+            self.host_snapshot().cloud_online
+        } else {
+            device.p2p_available
+        };
+        let platform = match device.platform.as_str() {
+            "windows" => "Windows",
+            "macos" => "macOS",
+            "ios" => "iOS",
+            "ipados" => "iPadOS",
+            "android" => "Android",
+            "web" => "网页",
+            _ => "其他",
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
             .child(
                 div()
                     .flex()
-                    .justify_between()
                     .items_center()
-                    .gap_2()
-                    .child(note(
-                        self.cloud
-                            .session
-                            .as_ref()
-                            .map(|session| session.account.username.clone())
-                            .unwrap_or_default(),
-                        MUTED,
-                    ))
+                    .justify_between()
+                    .gap_3()
+                    .child(heading(name.clone()).min_w_0().truncate())
+                    .child(self.refresh_button(cx)),
+            )
+            .child(
+                section(if local { "本机" } else { "云设备" })
+                    .child(row(0).child(row_label("平台", platform)))
+                    .child(row(1).child(row_label(
+                        "云接入状态",
+                        if online {
+                            "可连接"
+                        } else {
+                            "当前不可接入"
+                        },
+                    )))
+                    .child(row(2).child(row_label("设备 ID", id.to_string())))
                     .child(
-                        Button::new("refresh-cloud")
-                            .label(if self.cloud.busy {
-                                "正在处理"
-                            } else {
-                                "刷新"
+                        div()
+                            .flex()
+                            .gap_2()
+                            .when(!local, |actions| {
+                                actions.child(
+                                    Button::new("connect-cloud")
+                                        .primary()
+                                        .label(if view.is_some_and(|view| view.active) {
+                                            "返回远程会话"
+                                        } else {
+                                            "连接"
+                                        })
+                                        .disabled(if let Some(view) = view {
+                                            !view.active
+                                        } else {
+                                            !online || self.viewer.is_some()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.connect_cloud(id, cx)
+                                        })),
+                                )
                             })
-                            .disabled(self.cloud.busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh_cloud(cx))),
-                    ),
-            )
-            .when_some(self.cloud.error.clone(), |card, error| {
-                card.child(note(error, ALERT))
-            })
-            .when(
-                !self.cloud.busy && self.cloud.devices.is_empty() && self.cloud.error.is_none(),
-                |card| card.child(note("该账号下暂无已注册设备。", MUTED)),
-            )
-            .children(
-                self.cloud
-                    .devices
-                    .iter()
-                    .enumerate()
-                    .map(|(index, device)| {
-                        let id = device.id;
-                        let name = device.name.clone();
-                        let platform = match device.platform.as_str() {
-                            "windows" => "Windows",
-                            "macos" => "macOS",
-                            "ios" => "iOS",
-                            "ipados" => "iPadOS",
-                            "android" => "Android",
-                            "web" => "网页",
-                            _ => "其他",
-                        };
-                        row(index)
-                            .child(nav_icon(Destination::Devices, MUTED))
-                            .child(row_label(name.clone(), platform))
-                            .when(
-                                device.installation_id == self.preferences.installation,
-                                |row| row.child(label("本机")),
-                            )
+                            .when_some(view, |actions, view| {
+                                let stop = view.stop.clone();
+                                actions.child(
+                                    Button::new("stop-cloud-view")
+                                        .label(if view.active {
+                                            "断开"
+                                        } else {
+                                            "取消连接"
+                                        })
+                                        .on_click(move |_, _, _| {
+                                            stop.send_replace(true);
+                                        }),
+                                )
+                            })
                             .child(
-                                Button::new(("rename", index))
+                                Button::new("rename-cloud-device")
                                     .label("重命名")
                                     .disabled(self.cloud.busy)
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -368,13 +566,33 @@ impl Desk {
                                         cx.on_next_frame(window, |this, window, cx| {
                                             this.cloud
                                                 .name
-                                                .update(cx, |field, cx| field.focus(window, cx))
+                                                .update(cx, |field, cx| field.focus(window, cx));
                                         });
                                         cx.notify();
                                     })),
-                            )
-                    }),
+                            ),
+                    )
+                    .when_some(view.map(|view| view.detail.clone()), |card, detail| {
+                        card.child(note(detail, MUTED))
+                    })
+                    .when_some(
+                        self.cloud_view_status
+                            .as_ref()
+                            .filter(|(device, _)| *device == id),
+                        |card, (_, message)| card.child(note(message.clone(), ALERT)),
+                    ),
             )
+            .when(local, |page| page.child(self.cloud_access(cx)))
+            .when_some(self.cloud.error.clone(), |page, error| {
+                page.child(note(error, ALERT))
+            })
+    }
+
+    fn refresh_button(&self, cx: &mut Context<Self>) -> Button {
+        Button::new("refresh-cloud")
+            .label("刷新")
+            .disabled(self.cloud.busy || self.cloud.session.is_none())
+            .on_click(cx.listener(|this, _, _, cx| this.refresh_cloud(cx)))
     }
 
     fn settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -620,42 +838,108 @@ impl Desk {
     }
 
     fn advanced_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        section("云平台")
+        section_body()
             .child(
-                Switch::new("enable-cloud")
-                    .label("启用云平台")
-                    .checked(self.preferences.cloud_enabled)
-                    .disabled(self.cloud.busy)
+                section("云平台")
+                    .child(
+                        Switch::new("enable-cloud")
+                            .label("启用云平台")
+                            .checked(self.preferences.cloud_enabled)
+                            .disabled(self.cloud.busy)
+                            .on_click(cx.listener(|this, enabled: &bool, _, cx| {
+                                this.configure_cloud(
+                                    *enabled,
+                                    this.preferences.cloud_address.clone(),
+                                    cx,
+                                )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap_2()
+                            .child(div().flex_1().child(field_row(
+                                "API URL",
+                                Input::new(&self.cloud.address).disabled(self.cloud.busy),
+                            )))
+                            .child(
+                                Button::new("save-api-address")
+                                    .label("保存")
+                                    .disabled(self.cloud.busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let address =
+                                            this.cloud.address.read(cx).value().to_string();
+                                        this.configure_cloud(
+                                            this.preferences.cloud_enabled,
+                                            address,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+                    .child(note(
+                        "远程服务使用 HTTPS。本机或私有 IPv4 测试服务可使用 HTTP。",
+                        MUTED,
+                    ))
+                    .when_some(self.cloud.error.clone(), |card, error| {
+                        card.child(note(error, ALERT))
+                    }),
+            )
+            .when(self.cloud.session.is_some(), |page| {
+                page.child(self.cloud_access(cx))
+            })
+    }
+
+    fn cloud_access(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let host = self.host_snapshot();
+        let enabled = self.host_cloud_credentials().is_some();
+        let cloud_error = if self.preferences.host_mode == HostMode::Service {
+            self.cloud.service_cloud_error.clone().or(host.cloud_error)
+        } else {
+            host.cloud_error
+        };
+        section("同账号接入")
+            .child(
+                Switch::new("enable-cloud-access")
+                    .label("允许同账号设备控制本机")
+                    .checked(enabled)
+                    .disabled(self.cloud.busy || self.service_busy || self.cloud.session.is_none())
                     .on_click(cx.listener(|this, enabled: &bool, _, cx| {
-                        this.configure_cloud(*enabled, this.preferences.cloud_address.clone(), cx)
+                        let desired = enabled.then(|| this.cloud_host_account()).flatten();
+                        let previous =
+                            std::mem::replace(&mut this.preferences.cloud_hosting, desired);
+                        match this.preferences.save() {
+                            Ok(()) => {
+                                this.cloud.error = None;
+                                this.update_local_cloud();
+                            }
+                            Err(error) => {
+                                this.preferences.cloud_hosting = previous;
+                                this.cloud.error =
+                                    Some(format!("无法保存同账号接入设置 · {error}"));
+                            }
+                        }
+                        cx.notify();
                     })),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_end()
-                    .gap_2()
-                    .child(div().flex_1().child(field_row(
-                        "API URL",
-                        Input::new(&self.cloud.address).disabled(self.cloud.busy),
-                    )))
-                    .child(
-                        Button::new("save-api-address")
-                            .label("保存")
-                            .disabled(self.cloud.busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let address = this.cloud.address.read(cx).value().to_string();
-                                this.configure_cloud(this.preferences.cloud_enabled, address, cx);
-                            })),
-                    ),
-            )
             .child(note(
-                "远程服务使用 HTTPS。本机或私有 IPv4 测试服务可使用 HTTP。",
+                "开启本机接入后，登录同一云平台账号的设备可以免访问码连接。",
                 MUTED,
             ))
-            .when_some(self.cloud.error.clone(), |card, error| {
-                card.child(note(error, ALERT))
+            .when(enabled && cloud_error.is_none(), |card| {
+                card.child(note(
+                    if host.cloud_online {
+                        "云接入已上线"
+                    } else if host.enabled {
+                        "正在等待云接入上线"
+                    } else {
+                        "请在远程协助中开启本机接入"
+                    },
+                    if host.cloud_online { ACCENT } else { MUTED },
+                ))
             })
+            .when_some(cloud_error, |card, error| card.child(note(error, ALERT)))
     }
 
     fn cloud_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -858,6 +1142,215 @@ impl Desk {
             .flatten()
     }
 
+    pub(super) fn host_cloud_credentials(&self) -> Option<Credentials> {
+        let account = self.cloud_host_account()?;
+        if self.preferences.cloud_hosting.as_ref() != Some(&account) {
+            return None;
+        }
+        Some(Credentials::new(
+            self.cloud_endpoint()?,
+            self.cloud.session.as_ref()?.clone(),
+            self.preferences.installation,
+        ))
+    }
+
+    fn cloud_host_account(&self) -> Option<CloudHostAccount> {
+        Some(CloudHostAccount {
+            base: self.cloud_endpoint()?.to_string(),
+            account: self.cloud.session.as_ref()?.account.username.clone(),
+        })
+    }
+
+    fn update_local_cloud(&self) {
+        let desired = self.host_cloud_credentials();
+        if let Some(host) = &self.host {
+            host.cloud.send_if_modified(|current| {
+                if *current == desired {
+                    return false;
+                }
+                *current = desired;
+                true
+            });
+        }
+    }
+
+    fn reset_cloud_context(&mut self) {
+        self.cloud.session = None;
+        self.cloud.devices.clear();
+        self.cloud.renaming = None;
+        self.cloud.expiry = None;
+        self.cloud_view_status = None;
+        if matches!(self.destination, Destination::Device(_)) {
+            self.destination = Destination::Assistance;
+        }
+        if let Some(view) = &self.viewer
+            && matches!(view.target, RecentTarget::Cloud { .. })
+        {
+            view.stop.send_replace(true);
+        }
+        self.update_local_cloud();
+    }
+
+    fn connect_cloud(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if let Some(view) = &mut self.viewer {
+            if view.active
+                && matches!(&view.target, RecentTarget::Cloud { device, .. } if *device == id)
+            {
+                view.visible = true;
+                cx.notify();
+            }
+            return;
+        }
+        let (Some(base), Some(session), Some(device)) = (
+            self.cloud_endpoint(),
+            self.cloud.session.as_ref(),
+            self.cloud.devices.iter().find(|device| device.id == id),
+        ) else {
+            return;
+        };
+        if device.installation_id == self.preferences.installation || !device.p2p_available {
+            return;
+        }
+        let settings = match self.quality(cx) {
+            Ok(settings) => settings,
+            Err(error) => {
+                self.cloud_view_status = Some((id, error.to_string()));
+                cx.notify();
+                return;
+            }
+        };
+        let target = RecentTarget::Cloud {
+            base: base.to_string(),
+            account: session.account.username.clone(),
+            device: id,
+            name: device.name.clone(),
+        };
+        let credentials = Credentials::new(base, session.clone(), self.preferences.installation);
+        self.start_viewer(
+            ViewerOptions {
+                target: ViewerTarget::Cloud {
+                    credentials,
+                    device: id,
+                },
+                settings,
+            },
+            target,
+            cx,
+        );
+    }
+
+    pub(super) fn observe_cloud(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut ticks = 0;
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let Ok(synchronization) = this.update(cx, |this, cx| {
+                    ticks = (ticks + 1) % 8;
+                    if ticks == 0 {
+                        this.poll_devices(cx);
+                    }
+                    let configured = match &this.service {
+                        ServiceStatus::Ready(state) if !this.service_busy => state.cloud_configured,
+                        _ => {
+                            this.cloud.service_cloud = None;
+                            return None;
+                        }
+                    };
+                    let desired = if this.preferences.host_mode == HostMode::Service {
+                        this.host_cloud_credentials()
+                    } else {
+                        None
+                    };
+                    if this.cloud.service_cloud.as_ref() == Some(&desired)
+                        && configured == desired.is_some()
+                    {
+                        return None;
+                    }
+                    if !configured && desired.is_none() {
+                        this.cloud.service_cloud = Some(None);
+                        if this.cloud.service_cloud_error.take().is_some() { cx.notify(); }
+                        return None;
+                    }
+                    if this.cloud.service_cloud_error.is_some() && ticks != 0 {
+                        return None;
+                    }
+                    Some((this.runtime.clone(), desired, this.service_revision))
+                }) else {
+                    break;
+                };
+                let Some((runtime, desired, revision)) = synchronization else {
+                    continue;
+                };
+                let cloud = desired.clone();
+                let result = runtime
+                    .spawn_blocking(move || service::request(service::Command::SetCloud(cloud)))
+                    .await.map_err(anyhow::Error::from).and_then(|value| value);
+                if this
+                    .update(cx, |this, cx| {
+                        if revision != this.service_revision {
+                            return;
+                        }
+                        match result {
+                            Ok(state) => {
+                                this.cloud.service_cloud = Some(desired);
+                                this.cloud.service_cloud_error = None;
+                                this.service = ServiceStatus::Ready(state);
+                            }
+                            Err(error) => {
+                                this.cloud.service_cloud_error = Some(format!(
+                                    "无法同步服务的云接入设置 · {error:#}。如果已安装旧版服务，请更新服务程序。"
+                                ));
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn poll_devices(&mut self, cx: &mut Context<Self>) {
+        let (Some(base), Some(session)) = (self.cloud_endpoint(), self.cloud.session.clone())
+        else {
+            return;
+        };
+        if self.cloud.busy {
+            return;
+        }
+        let endpoint = base.clone();
+        let auth = session.clone();
+        let revision = self.cloud.device_revision;
+        let task = self
+            .runtime
+            .spawn(async move { Api::new(endpoint)?.devices(&auth).await });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = task.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.cloud.device_revision != revision
+                    || this.cloud_endpoint().as_ref() != Some(&base)
+                    || this.cloud.session.as_ref() != Some(&session)
+                {
+                    return;
+                }
+                match result {
+                    Ok(devices) => this.cloud.devices = devices,
+                    Err(error) if cloud::unauthorized(&error) => {
+                        this.clear_cloud(&base, "登录已失效，请重新登录", cx)
+                    }
+                    Err(_) => return,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn configure_cloud(
         &mut self,
         enabled: bool,
@@ -896,10 +1389,7 @@ impl Desk {
     }
 
     pub(super) fn restore_cloud(&mut self, cx: &mut Context<Self>) {
-        self.cloud.session = None;
-        self.cloud.devices.clear();
-        self.cloud.expiry = None;
-        self.cloud.renaming = None;
+        self.reset_cloud_context();
         let Some(base) = self.cloud_endpoint() else {
             self.cloud.account_open = false;
             return;
@@ -930,12 +1420,11 @@ impl Desk {
             })
         });
         self.cloud.session = Some(session);
+        self.update_local_cloud();
     }
 
     fn clear_cloud(&mut self, base: &Url, message: &str, cx: &mut Context<Self>) {
-        self.cloud.session = None;
-        self.cloud.devices.clear();
-        self.cloud.renaming = None;
+        self.reset_cloud_context();
         self.cloud.error = Some(cloud::clear_session(base).map_or_else(
             |error| format!("{message} · 无法清理本机凭据：{error}"),
             |()| message.into(),
@@ -995,9 +1484,7 @@ impl Desk {
             true,
             move |api| async move { api.logout(&session, installation).await },
             |this, (), _| {
-                this.cloud.session = None;
-                this.cloud.devices.clear();
-                this.cloud.expiry = None;
+                this.reset_cloud_context();
             },
             cx,
         );
@@ -1045,6 +1532,7 @@ impl Desk {
             return;
         };
         self.cloud.busy = true;
+        self.cloud.device_revision += 1;
         self.cloud.error = None;
         let endpoint = base.clone();
         let task = self
@@ -1075,11 +1563,11 @@ impl Desk {
     }
 }
 
-pub(super) fn heading(title: &'static str) -> gpui::Div {
+pub(super) fn heading(title: impl Into<SharedString>) -> gpui::Div {
     div()
         .text_2xl()
         .font_weight(gpui::FontWeight::BOLD)
-        .child(title)
+        .child(title.into())
 }
 
 fn section(title: &'static str) -> gpui::Div {
@@ -1182,10 +1670,7 @@ fn nav_icon(destination: Destination, color: u32) -> impl IntoElement {
                     draw(&[(6., 16.), (12., 16.)], false);
                     draw(&[(9., 13.), (9., 16.)], false);
                 }
-                Destination::Devices => {
-                    draw(&[(3., 4.), (15., 4.), (15., 12.), (3., 12.)], true);
-                    draw(&[(3., 12.), (1., 15.), (17., 15.), (15., 12.)], false);
-                }
+                Destination::Device(_) => {}
                 Destination::Settings => {
                     for (y, x) in [(4., 6.), (9., 12.), (14., 8.)] {
                         draw(&[(2., y), (16., y)], false);

@@ -111,8 +111,8 @@ func (r *rendezvous) prune() {
 func (r *rendezvous) announce(c fiber.Ctx) error {
 	active := currentSession(c)
 	var d device
-	if active.DeviceID == "" || r.db.First(&d, "id = ? AND account_id = ? AND platform = ?", active.DeviceID, active.AccountID, "macos").Error != nil {
-		return apiError{403, "host_unavailable", "A registered Mac is required."}
+	if active.DeviceID == "" || r.db.First(&d, "id = ? AND account_id = ? AND platform IN ?", active.DeviceID, active.AccountID, []string{"macos", "windows"}).Error != nil {
+		return apiError{403, "host_unavailable", "A registered macOS or Windows host is required."}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

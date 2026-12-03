@@ -55,13 +55,21 @@ impl Pin {
     }
 
     pub fn record(self) -> String {
-        format!("krdesk:v1:{}", URL_SAFE_NO_PAD.encode(self.0))
+        format!("krdesk:v1:{}", self.encoded())
+    }
+
+    pub fn encoded(self) -> String {
+        URL_SAFE_NO_PAD.encode(self.0)
     }
 
     fn parse(value: &str) -> Result<Self> {
         let value = value
             .strip_prefix("krdesk:v1:")
             .context("设备指纹格式无效")?;
+        Self::from_encoded(value)
+    }
+
+    pub fn from_encoded(value: &str) -> Result<Self> {
         Ok(Self(
             URL_SAFE_NO_PAD
                 .decode(value)?
@@ -166,6 +174,10 @@ pub struct Identity {
 }
 
 impl Identity {
+    pub fn temporary() -> Result<Self> {
+        Self::new(rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?.serialize_der())
+    }
+
     pub fn new(private: Vec<u8>) -> Result<Self> {
         let private = PrivatePkcs8KeyDer::from(private);
         let key =
@@ -182,7 +194,7 @@ impl Identity {
     }
 
     pub fn listen(&self, addr: SocketAddr) -> Result<quinn::Endpoint> {
-        let server = self.server_config()?;
+        let server = self.server_config(false)?;
         let socket = socket2::Socket::new(
             socket2::Domain::for_address(addr),
             socket2::Type::DGRAM,
@@ -202,7 +214,23 @@ impl Identity {
         )?)
     }
 
-    fn server_config(&self) -> Result<quinn::ServerConfig> {
+    pub async fn accept_cloud(
+        &self,
+        socket: Arc<dyn quinn::AsyncUdpSocket>,
+    ) -> Result<(quinn::Endpoint, quinn::Connection)> {
+        let endpoint = quinn::Endpoint::new_with_abstract_socket(
+            cloud_endpoint_config()?,
+            Some(self.server_config(true)?),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )?;
+        // The socket already admits packets from only the authenticated nominated address.
+        let connection = endpoint.accept().await.context("P2P 监听已关闭")?.await?;
+        endpoint.set_server_config(None);
+        Ok((endpoint, connection))
+    }
+
+    fn server_config(&self, p2p: bool) -> Result<quinn::ServerConfig> {
         let mut tls =
             rustls::ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
                 .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -215,7 +243,10 @@ impl Identity {
         tls.send_tls13_tickets = 0;
         let mut server =
             quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-        server.transport_config(Arc::new(transport(true)));
+        server.transport_config(Arc::new(transport(true, p2p)));
+        if p2p {
+            server.migration(false);
+        }
         Ok(server)
     }
 }
@@ -271,7 +302,7 @@ impl ServerCertVerifier for VerifyPin {
     }
 }
 
-fn transport(server: bool) -> quinn::TransportConfig {
+fn transport(server: bool, p2p: bool) -> quinn::TransportConfig {
     let mut config = quinn::TransportConfig::default();
     config.max_concurrent_bidi_streams(u32::from(server).into());
     config.max_concurrent_uni_streams(if server { 0u32 } else { 2u32 }.into());
@@ -284,6 +315,10 @@ fn transport(server: bool) -> quinn::TransportConfig {
             .try_into()
             .expect("valid idle timeout"),
     ));
+    if p2p {
+        // The reference clients forward datagrams over a 1200-byte UDP path.
+        config.initial_mtu(1200).mtu_discovery_config(None);
+    }
     config
 }
 
@@ -300,7 +335,7 @@ impl Drop for Peer {
 }
 
 pub async fn dial(host: &str, port: u16, pin: Option<Pin>) -> Result<Peer> {
-    let config = client_config(pin)?;
+    let config = client_config(pin, false)?;
     let mut error = anyhow!("地址没有可连接的 IP");
     let addresses =
         tokio::time::timeout(HANDSHAKE, tokio::net::lookup_host((host, port))).await??;
@@ -386,7 +421,7 @@ async fn raw_udp_loopback(ip: IpAddr) -> Result<()> {
     Ok(())
 }
 
-fn client_config(pin: Option<Pin>) -> Result<quinn::ClientConfig> {
+fn client_config(pin: Option<Pin>, p2p: bool) -> Result<quinn::ClientConfig> {
     let provider = ring::default_provider();
     let verifier = Arc::new(VerifyPin {
         pin,
@@ -399,8 +434,28 @@ fn client_config(pin: Option<Pin>) -> Result<quinn::ClientConfig> {
         .with_no_client_auth();
     tls.alpn_protocols = vec![PREFACE.to_vec()];
     let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    config.transport_config(Arc::new(transport(false)));
+    config.transport_config(Arc::new(transport(false, p2p)));
 
+    Ok(config)
+}
+
+pub async fn dial_cloud(
+    socket: Arc<dyn quinn::AsyncUdpSocket>,
+    addr: SocketAddr,
+    pin: Pin,
+) -> Result<Peer> {
+    let endpoint = quinn::Endpoint::new_with_abstract_socket(
+        cloud_endpoint_config()?,
+        None,
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )?;
+    connect(endpoint, addr, client_config(Some(pin), true)?).await
+}
+
+fn cloud_endpoint_config() -> Result<quinn::EndpointConfig> {
+    let mut config = quinn::EndpointConfig::default();
+    config.max_udp_payload_size(1200)?;
     Ok(config)
 }
 
@@ -484,7 +539,11 @@ mod tests {
             let address = "127.0.0.1:47321".parse().unwrap();
             (
                 address,
-                memory_endpoint(&network, address, Some(identity.server_config().unwrap())),
+                memory_endpoint(
+                    &network,
+                    address,
+                    Some(identity.server_config(false).unwrap()),
+                ),
             )
         } else {
             let server = identity.listen("[::]:0".parse().unwrap()).unwrap();
@@ -496,7 +555,7 @@ mod tests {
         let dial_test = |client_port, pin| {
             let network = network.clone();
             async move {
-                let config = client_config(pin).unwrap();
+                let config = client_config(pin, false).unwrap();
                 time_limit(async {
                     if in_memory {
                         let client = memory_endpoint(

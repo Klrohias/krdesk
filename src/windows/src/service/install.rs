@@ -410,6 +410,7 @@ fn provision(profile: Profile, identity: Vec<u8>, operator: String) -> Result<()
         profile,
         operator,
         enabled: false,
+        cloud: None,
     };
     write_config(&root, &config).context("无法保存接入设置")?;
     protected_directory(&root)?;

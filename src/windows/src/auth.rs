@@ -147,6 +147,14 @@ impl Gate {
             self.failures.push_back((now, source));
             return pb::Result::InvalidCode;
         }
+        self.admit_verified(available)
+    }
+
+    pub fn busy(&self) -> bool {
+        self.active
+    }
+
+    pub fn admit_verified(&mut self, available: bool) -> pb::Result {
         if self.active {
             return pb::Result::Busy;
         }

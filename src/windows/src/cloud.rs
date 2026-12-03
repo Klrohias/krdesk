@@ -66,12 +66,12 @@ fn local_name() -> String {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Account {
     pub username: String,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Session {
     access_token: String,
     expires_at: String,
@@ -96,6 +96,8 @@ pub struct Device {
     pub installation_id: Uuid,
     pub name: String,
     pub platform: String,
+    #[serde(default)]
+    pub p2p_available: bool,
 }
 
 #[derive(Deserialize)]
@@ -128,6 +130,9 @@ impl fmt::Display for ApiError {
             Some("rate_limited") => "操作过于频繁，请稍后重试",
             Some("invalid_device_name") => "设备名称须为 1–80 个字符且不能包含控制字符",
             Some("not_found") => "云平台找不到该设备，请刷新列表",
+            Some("host_unavailable") => "远程设备当前无法接入",
+            Some("p2p_busy") => "远程设备正在处理另一个连接请求",
+            Some("p2p_capacity") => "云平台的直连服务已达容量上限，请稍后重试",
             _ => return write!(f, "云平台请求失败（HTTP {}）", self.status.as_u16()),
         };
         f.write_str(text)
@@ -140,6 +145,15 @@ pub fn unauthorized(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<ApiError>()
         .is_some_and(|error| error.status == StatusCode::UNAUTHORIZED)
+}
+
+pub fn registration_unavailable(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ApiError>().is_some_and(|error| {
+        matches!(
+            error.status,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        )
+    })
 }
 
 pub struct Api {
@@ -237,7 +251,7 @@ impl Api {
         (self.secrets.clear)(&self.base)
     }
 
-    async fn json<T: DeserializeOwned>(
+    pub(crate) async fn json<T: DeserializeOwned>(
         &self,
         method: Method,
         path: &str,
@@ -249,7 +263,7 @@ impl Api {
             .map_err(|_| anyhow::anyhow!("云平台返回了无效的 JSON 数据"))
     }
 
-    async fn request(
+    pub(crate) async fn request(
         &self,
         method: Method,
         path: &str,

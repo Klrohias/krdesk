@@ -90,7 +90,7 @@ internal fun DeviceList(model: ViewerModel, cloud: CloudModel, icon: ImageVector
                             }
                             Column(horizontalAlignment = Alignment.End) {
                                 val connection = cloud.connection
-                                if (device.online && device.platform == "macos" && device.id != cloud.localDevice?.id && connection != null) {
+                                if (device.online && device.id != cloud.localDevice?.id && connection != null) {
                                     Button(onClick = { model.connectCloud(connection, device) }) { Text("连接") }
                                 }
                                 Button(onClick = { pendingRename = device }, enabled = !cloud.loading) { Text("重命名") }

@@ -19,7 +19,8 @@ struct CloudDevice: Codable, Equatable, Identifiable {
     let name: String
     let platform: String
     private var p2pAvailable: Bool?
-    var canConnect: Bool { platform == "macos" && p2pAvailable == true }
+    var supportsHosting: Bool { platform == "macos" || platform == "windows" }
+    var canConnect: Bool { supportsHosting && p2pAvailable == true }
 
     var registration: Self {
         var device = self

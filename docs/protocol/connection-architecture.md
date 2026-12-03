@@ -6,7 +6,7 @@ The application session uses the same channels whether a peer is reached at an I
 |---|---|
 | Connection establishment | Resolve the target and produce a peer-verified connection. The direct implementation handles address resolution, QUIC setup and device fingerprint verification. |
 | Connection channels | Open and frame the reliable control stream, demultiplex datagrams, deliver a bounded keyframe recovery stream, and close pending operations when the connection ends. |
-| Application session | Negotiate codecs and quality, authenticate the access code, and decide when media and input may be consumed. |
+| Application session | Negotiate codecs and quality, authenticate the access code or one-time invitation proof, and decide when media and input may be consumed. |
 | Media and input | Capture, encode, reassemble, decode and present the desktop. Apply keyboard and pointer events after access is granted. |
 
 The control stream carries Protobuf records. Video shards, Opus packets and pointer movement use the QUIC DATAGRAM extension with distinct queue budgets. A recovery frame travels on a separate unidirectional stream, and its acknowledgement travels on the control stream. These are independent application channels on one QUIC connection. The layouts and test vectors are specified in [krdesk/1](krdesk-1.md) and [test vectors](test-vectors.md).
@@ -38,4 +38,4 @@ Future reliable features need a negotiated stream type and a bounded stream rout
 
 ## Cloud device routing
 
-The [P2P protocol](p2p.md) describes online leases, invitations, UDP nomination, and the invitation proof used for same-account admission. macOS forwards the nominated path to its private loopback QUIC listener. Android's Kwik connection uses the nominated UDP socket directly. A host can enable cloud access independently of its direct IP listener.
+The [P2P protocol](p2p.md) describes online leases, invitations, UDP nomination, and the invitation proof used for same-account admission. macOS forwards the nominated path to its private loopback QUIC listener. Android's Kwik connection and Windows' Quinn connection use the nominated UDP socket directly. Windows requires the user to enable both host access and same-account access. The direct and cloud listeners share a single active host slot.

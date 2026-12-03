@@ -2,6 +2,7 @@
 
 mod auth;
 mod cloud;
+mod p2p;
 mod preferences;
 mod service;
 mod transport;

@@ -34,13 +34,15 @@ When access is enabled, the service manages an inbound Windows Firewall rule for
 
 Windows recreates capture on desktop switches and starts a new video generation. Current Windows viewers suspend capture display and input during the transition. A desktop unavailable for more than 20 seconds ends the session. UAC prompts and sign-in still use the normal Windows UI and Windows account credentials.
 
-**设备列表 → 最近连接** keeps the latest 30 successfully authenticated direct connections. Choose **连接** to fill in that device's endpoint and enter its current access code. The history, device key and confirmed fingerprints persist under `%LOCALAPPDATA%\com.klrotech.krdesk\rust`.
+**远程协助 → 最近连接** keeps the latest 30 successfully authenticated connections. Choose **连接** to fill in a direct device's endpoint and enter its current access code, or **查看设备** to reopen a cloud device's detail page. Cloud history is shown for the matching signed-in account and API URL. The history, device key and confirmed fingerprints persist under `%LOCALAPPDATA%\com.klrotech.krdesk\rust`.
 
 ## Cloud platform
 
-Open **设置 → 高级设置**, save the service URL, then enable **云平台**. Select **登录** at the bottom of the sidebar. Signing in registers the Windows installation under the account and preserves its existing device name. **设备列表 → 云平台设备** lists registrations and lets you refresh or rename them. Signing out unregisters this installation and revokes the current session. Turning off cloud features pauses cloud requests. The saved session remains in Windows Credential Manager and resumes if it is still valid when re-enabled.
+Open **设置 → 高级设置**, save the service URL, then enable **云平台**. Select **登录** at the bottom of the sidebar. Signing in registers the Windows installation under the account and preserves its existing device name. Expand **我的设备** and select a device to see its platform, cloud access status and registration ID or rename it. Choose **连接** for a device with an active host lease.
 
-Cloud records provide account-level device management. Remote sessions still connect directly using the host address, UDP port and access code. [Cloud platform protocol](../../docs/protocol/cloud-platform.md)
+To accept same-account connections, turn on **允许同账号设备控制本机** on the local device page or in **高级设置**, then start host access in **远程协助**. This works in normal and service modes. The Windows service keeps the opted-in cloud session in its administrator- and SYSTEM-only configuration so it can host while the app is closed. Use **更新服务程序** for an existing installation that predates cloud hosting. Signing out unregisters the installation and revokes its cloud session. Turning off cloud features withdraws cloud access and retains the saved login in Windows Credential Manager.
+
+Windows, macOS and Android viewers use an authenticated invitation and STUN/UDP hole punching to establish a direct QUIC session. Deploy a cloud server version that accepts Windows host presence and advertise a reachable UDP STUN server for cross-network use. Older macOS and Android versions show the connection action only on Macs. Networks that block direct UDP paths return a timeout. [P2P protocol](../../docs/protocol/p2p.md)
 
 ## Media and desktop support
 

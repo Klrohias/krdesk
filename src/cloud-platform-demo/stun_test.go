@@ -19,18 +19,24 @@ func TestSTUNBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	if err := client.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
 	request, err := stun.Build(stun.TransactionID, stun.BindingRequest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.Write(request.Raw); err != nil {
-		t.Fatal(err)
-	}
 	buffer := make([]byte, 128)
-	count, err := client.Read(buffer)
+	var count int
+	for range 3 {
+		if err := client.SetDeadline(time.Now().Add(500 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Write(request.Raw); err != nil {
+			t.Fatal(err)
+		}
+		count, err = client.Read(buffer)
+		if failure, ok := err.(net.Error); !ok || !failure.Timeout() {
+			break
+		}
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

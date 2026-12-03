@@ -18,6 +18,7 @@ use windows::Win32::Foundation::RECT;
 use super::{FEATURES, close, send};
 use crate::{
     auth::{CodeMode, Gate},
+    p2p::{self, CloudAdmission, Credentials},
     platform::{
         audio,
         desktop::{self, Desktop, Scope},
@@ -30,6 +31,8 @@ use crate::{
         pb::{self, ControlType},
     },
 };
+
+mod cloud_host;
 
 pub struct HostOptions {
     pub port: u16,
@@ -50,14 +53,32 @@ pub enum HostEvent {
     Detail(String),
     InputStatus(Option<String>),
     NetworkCheck(transport::LoopbackCheck),
+    CloudStatus {
+        online: bool,
+        error: Option<String>,
+    },
 }
 
 type Events = mpsc::UnboundedSender<HostEvent>;
 
-pub async fn host(options: HostOptions, events: Events, stop: watch::Receiver<bool>) -> Result<()> {
+pub async fn host(
+    options: HostOptions,
+    cloud: watch::Receiver<Option<Credentials>>,
+    events: Events,
+    stop: watch::Receiver<bool>,
+) -> Result<()> {
     let identity = transport::Store::local()?.identity()?;
     let gate = Gate::new(options.mode, &options.fixed_code);
-    run_host(options.port, identity, gate, Scope::User, events, stop).await
+    run_host(
+        options.port,
+        identity,
+        gate,
+        Scope::User,
+        cloud,
+        events,
+        stop,
+    )
+    .await
 }
 
 pub async fn run_host(
@@ -65,6 +86,7 @@ pub async fn run_host(
     identity: transport::Identity,
     gate: Gate,
     scope: Scope,
+    cloud: watch::Receiver<Option<Credentials>>,
     events: Events,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -79,6 +101,13 @@ pub async fn run_host(
     let gate = Arc::new(Mutex::new(gate));
     let limit = Arc::new(Semaphore::new(32));
     let mut sessions = JoinSet::new();
+    sessions.spawn(cloud_host::run(
+        cloud,
+        gate.clone(),
+        scope,
+        events.clone(),
+        stop.clone(),
+    ));
     if scope == Scope::Console {
         let bound = endpoint.local_addr()?;
         let events = events.clone();
@@ -110,7 +139,7 @@ pub async fn run_host(
                 sessions.spawn(async move {
                     let _permit = permit;
                     if let Ok(Ok(peer)) = time::timeout(HANDSHAKE, incoming).await {
-                        if let Err(error) = serve(&peer, gate, scope, &events, stop).await {
+                        if let Err(error) = serve(&peer, gate, scope, &events, stop, None).await {
                             eprintln!("host {}: {error:#}", peer.remote_address());
                         }
                         peer.close(0u32.into(), b"finished");
@@ -151,7 +180,11 @@ async fn serve(
     scope: Scope,
     events: &Events,
     mut stop: watch::Receiver<bool>,
+    cloud: Option<CloudAdmission>,
 ) -> Result<()> {
+    if *stop.borrow() {
+        return Ok(());
+    }
     let negotiate = async {
         let (mut send_stream, mut recv) = peer.accept_bi().await?;
         let mut preface = [0; PREFACE.len()];
@@ -209,14 +242,30 @@ async fn serve(
         .await?;
         let auth = control.required().await?;
         ensure!(auth.kind == ControlType::Authenticate, "期望 Authenticate");
-        let code = auth.decode::<pb::Authentication>()?.code;
+        let auth = auth.decode::<pb::Authentication>()?;
         let available = desktop::available(scope);
         let (disconnect, disconnected) = watch::channel(false);
         let result = {
             let mut guard = gate
                 .lock()
                 .map_err(|_| anyhow::anyhow!("主机认证状态不可用"))?;
-            let result = guard.admit(&code, peer.remote_address().ip(), available, Instant::now());
+            let result = match cloud {
+                Some(proof) => {
+                    if proof.verify(&auth) {
+                        guard.admit_verified(available)
+                    } else {
+                        pb::Result::InvalidCode
+                    }
+                }
+                None if auth.cloud_session.is_empty() && auth.cloud_proof.is_empty() => guard
+                    .admit(
+                        &auth.code,
+                        peer.remote_address().ip(),
+                        available,
+                        Instant::now(),
+                    ),
+                _ => pb::Result::InvalidCode,
+            };
             if result == pb::Result::Accepted {
                 let _ = events.send(HostEvent::Active {
                     connected: true,

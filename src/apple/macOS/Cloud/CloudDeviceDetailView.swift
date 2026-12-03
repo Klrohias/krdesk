@@ -16,7 +16,7 @@ struct CloudDeviceDetailView: View {
 
     private var connectionUnavailableReason: LocalizedStringKey? {
         if cloud.localDevice?.id == device.id { return "这是本机" }
-        if device.platform != "macos" { return "暂不支持作为被控端" }
+        if !device.supportsHosting { return "暂不支持作为被控端" }
         if cloud.signaling == nil { return "当前云平台地址不支持云直连" }
         if !device.canConnect { return "设备暂不可连接" }
         if connections.connecting || client.connecting || client.canShowViewer { return "已有远程连接正在使用" }

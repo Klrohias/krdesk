@@ -99,6 +99,9 @@ impl Desk {
                     network_check: None,
                     firewall_error: None,
                     input_error: host.input_error.clone(),
+                    cloud_configured: host.cloud.borrow().is_some(),
+                    cloud_online: host.cloud_online,
+                    cloud_error: host.cloud_error.clone(),
                 })
         }
     }
