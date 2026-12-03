@@ -38,4 +38,4 @@ Future reliable features need a negotiated stream type and a bounded stream rout
 
 ## Cloud device routing
 
-The [P2P protocol](p2p.md) describes online leases, invitations, UDP nomination, and the invitation proof used for same-account admission. macOS forwards the nominated path to its private loopback QUIC listener. Android's Kwik connection and Windows' Quinn connection use the nominated UDP socket directly. Windows requires the user to enable both host access and same-account access. The direct and cloud listeners share a single active host slot.
+The [P2P protocol](p2p.md) describes online leases, invitations, UDP nomination, and the invitation proof shared by same-account connections and remote assistance by device ID. Typed-ID assistance also uses the host's access-code gate. macOS forwards the nominated path to its private loopback QUIC listener. Android's Kwik connection and Windows' Quinn connection use the nominated UDP socket directly. Windows requires the user to enable both host access and same-account access. The direct and cloud listeners share a single active host slot.

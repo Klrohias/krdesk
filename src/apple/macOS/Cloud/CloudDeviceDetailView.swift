@@ -19,6 +19,7 @@ struct CloudDeviceDetailView: View {
         if cloud.localDevice?.id == device.id { return "这是本机" }
         if !device.supportsHosting { return "暂不支持作为被控端" }
         if cloud.signaling == nil { return "当前云平台地址不支持云直连" }
+        if isOnline, !device.canConnect { return "对方未允许同账号设备连接" }
         if !device.canConnect { return "设备暂不可连接" }
         if connections.connecting || client.connecting || client.canShowViewer { return "已有远程连接正在使用" }
         return nil

@@ -16,22 +16,26 @@ struct CloudSession: Codable {
 struct CloudDevice: Codable, Equatable, Identifiable {
     let id: UUID
     let installationId: UUID
+    let publicId: String?
     let name: String
     let platform: String
     private var p2pAvailable: Bool?
-    var isOnline: Bool? { p2pAvailable }
+    private var p2pOnline: Bool?
+    var isOnline: Bool? { p2pOnline ?? p2pAvailable }
     var supportsHosting: Bool { platform == "macos" || platform == "windows" }
     var canConnect: Bool { supportsHosting && p2pAvailable == true }
 
     var registration: Self {
         var device = self
         device.p2pAvailable = nil
+        device.p2pOnline = nil
         return device
     }
 
     func preservingPresence(from previous: Self) -> Self {
         var device = self
         device.p2pAvailable = previous.p2pAvailable
+        device.p2pOnline = previous.p2pOnline
         return device
     }
 }
@@ -48,6 +52,9 @@ struct CloudAPI {
             case "unauthorized": "登录已失效，请重新登录。"
             case "rate_limited": "操作过于频繁，请稍后重试。"
             case "invalid_device_name": "设备名称须包含 1 至 80 个字符。"
+            case "host_unavailable": "设备当前无法通过云平台接入，请检查设备 ID 和对方的接入设置。"
+            case "invalid_target": "不能连接本机。"
+            case "p2p_busy": "已有连接尝试正在进行，请稍后重试。"
             default: "云平台请求失败（HTTP \(status)）。"
             }
         }
@@ -110,9 +117,9 @@ struct CloudAPI {
         _ = try await request("sessions/current", method: "DELETE", token: token)
     }
 
-    func register(installation: UUID, name: String, token: String) async throws {
+    func register(installation: UUID, name: String, token: String) async throws -> CloudDevice {
         let body = try JSONEncoder().encode(Registration(name: name))
-        _ = try await request(installationPath(installation), method: "PUT", token: token, body: body)
+        return try await decode(installationPath(installation), method: "PUT", token: token, body: body)
     }
 
     func unregister(installation: UUID, token: String) async throws {
@@ -137,15 +144,17 @@ struct CloudAPI {
     }
 
     func decode<T: Decodable>(_ path: String, method: String = "GET", token: String? = nil,
-                                      body: Data? = nil) async throws -> T {
-        let data = try await request(path, method: method, token: token, body: body)
+                              body: Data? = nil, query: [URLQueryItem] = []) async throws -> T {
+        let data = try await request(path, method: method, token: token, body: body, query: query)
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         return try decoder.decode(T.self, from: data)
     }
 
-    func request(_ path: String, method: String, token: String?, body: Data? = nil) async throws -> Data {
-        var request = URLRequest(url: base.appending(path: path), cachePolicy: .reloadIgnoringLocalCacheData)
+    func request(_ path: String, method: String, token: String?, body: Data? = nil, query: [URLQueryItem] = []) async throws -> Data {
+        var url = base.appending(path: path)
+        if !query.isEmpty { url.append(queryItems: query) }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }

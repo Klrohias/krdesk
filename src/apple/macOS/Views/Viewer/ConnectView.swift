@@ -2,12 +2,15 @@ import SwiftUI
 
 struct ConnectView: View {
     @Bindable var client: ClientController
-    let cloudEnabled: Bool
+    let cloud: CloudModel
+    let connections: CloudConnections
     @Binding var focusAddress: Bool
+    @State private var inputError: String?
     @FocusState private var addressFocused: Bool
     @Environment(\.openWindow) private var openWindow
 
-    private var addressLabel: LocalizedStringKey { cloudEnabled ? "设备 ID 或远程地址" : "远程地址" }
+    private var addressLabel: LocalizedStringKey { cloud.enabled ? "设备 ID 或远程地址" : "远程地址" }
+    private var busy: Bool { connections.connecting || client.connecting || client.active != nil }
 
     var body: some View {
         DeskCard(title: "发起远程连接", icon: "arrow.up.right") {
@@ -22,16 +25,22 @@ struct ConnectView: View {
             }
             .textFieldStyle(.roundedBorder)
             .controlSize(.large)
-            .disabled(client.connecting || client.active != nil)
+            .disabled(busy)
 
-            if !client.error.isEmpty {
+            if let inputError {
+                Text(inputError).font(.callout).foregroundStyle(.red)
+            } else if connections.connecting {
+                Text("正在建立 P2P 连接…").font(.callout).foregroundStyle(.secondary)
+            } else if !client.error.isEmpty {
                 Text(client.error).font(.callout).foregroundStyle(.red).textSelection(.enabled)
             } else if client.connecting || client.active != nil {
                 Text(client.status).font(.callout).foregroundStyle(.secondary)
             }
             HStack {
-                if client.connecting || client.active != nil {
-                    Button(client.active == nil ? "取消连接" : "断开连接", action: client.disconnect)
+                if busy {
+                    Button(client.active == nil ? "取消连接" : "断开连接") {
+                        if connections.connecting { connections.cancelOutgoing() } else { client.disconnect() }
+                    }
                         .buttonStyle(.bordered)
                     if client.canShowViewer {
                         Button("打开远程窗口", action: showViewer).buttonStyle(.borderless)
@@ -47,6 +56,7 @@ struct ConnectView: View {
             }
             .controlSize(.large)
         }
+        .onChange(of: client.address) { inputError = nil }
         .onChange(of: focusAddress, initial: true) { _, shouldFocus in
             guard shouldFocus else { return }
             addressFocused = true
@@ -55,7 +65,18 @@ struct ConnectView: View {
     }
 
     private func connect() {
-        if client.connectDirect(cloudEnabled: cloudEnabled) { showViewer() }
+        guard !busy else { return }
+        inputError = nil
+        let value = client.address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cloud.enabled, !value.isEmpty, value.utf8.allSatisfy({ (48...57).contains($0) }) {
+            do {
+                if try connections.connect(deviceID: value) { showViewer() }
+            } catch {
+                inputError = error.localizedDescription
+            }
+        } else if client.connectDirect() {
+            showViewer()
+        }
     }
 
     private func showViewer() { openWindow(id: AppWindow.viewer) }

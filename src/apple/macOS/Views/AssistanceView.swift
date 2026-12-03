@@ -7,7 +7,8 @@ struct AssistanceView: View {
 
     let host: HostController
     let client: ClientController
-    let cloudEnabled: Bool
+    let cloud: CloudModel
+    let connections: CloudConnections
     let openSettings: () -> Void
     let revealConnectionForm: () -> Void
     @State private var focusAddress = false
@@ -18,13 +19,13 @@ struct AssistanceView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
-            IncomingCard(host: host, cloudEnabled: cloudEnabled, openSettings: openSettings)
+            IncomingCard(host: host, cloud: cloud, connections: connections, openSettings: openSettings)
 
-            ConnectView(client: client, cloudEnabled: cloudEnabled, focusAddress: $focusAddress)
+            ConnectView(client: client, cloud: cloud, connections: connections, focusAddress: $focusAddress)
                 .id(Self.connectionFormID)
 
             RecentDevicesView(client: client) { target in
-                guard client.prepareConnection(to: target) else { return }
+                guard !connections.connecting, client.prepareConnection(to: target) else { return }
                 revealConnectionForm()
                 focusAddress = true
             }
@@ -34,26 +35,33 @@ struct AssistanceView: View {
 
 private struct IncomingCard: View {
     let host: HostController
-    let cloudEnabled: Bool
+    let cloud: CloudModel
+    let connections: CloudConnections
     let openSettings: () -> Void
     @State private var copiedValue: String?
     @State private var showsFingerprint = false
     @State private var fixedCodeAction: FixedCodeAction?
 
     private enum FixedCodeAction {
-        case edit, startHosting, changeMode(CodeGate.Mode)
+        case edit, startIP, changeAccess(CloudConnections.AccessMode), changeVerification(CodeGate.Mode)
     }
+
+    private var credentialsEnabled: Bool { connections.directEnabled || connections.idEnabled }
 
     var body: some View {
         DeskCard(title: "允许远程连接", icon: "laptopcomputer.and.arrow.down") {
-            Toggle("允许远程连接", isOn: Binding(get: { host.listening }, set: setHosting))
+            Toggle("允许 IP 直连", isOn: Binding(get: { connections.directEnabled }, set: setDirectAccess))
                 .labelsHidden()
                 .toggleStyle(.switch)
+                .help("允许 IP 直连")
         } content: {
             accessSettings
 
             if !host.error.isEmpty {
                 Text(host.error).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+            }
+            if let error = connections.hostError {
+                Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled)
             }
 
             if !host.canControlDesktop {
@@ -75,8 +83,9 @@ private struct IncomingCard: View {
                 let action = fixedCodeAction
                 fixedCodeAction = nil
                 switch action {
-                case .startHosting: host.start()
-                case .changeMode(let mode): host.setMode(mode)
+                case .startIP: connections.setDirectAccess(true)
+                case .changeAccess(let mode): connections.setAccessMode(mode)
+                case .changeVerification(let mode): host.setMode(mode)
                 case .edit, nil: break
                 }
             }
@@ -85,24 +94,24 @@ private struct IncomingCard: View {
 
     private var accessSettings: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if cloudEnabled {
+            hostStatus
+
+            if cloud.session != nil {
                 Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 12) {
                     GridRow {
-                        hostStatus
+                        connectionMenu
                         verificationMenu
                     }
                     GridRow(alignment: .top) {
-                        credentialColumn("设备 ID") {
-                            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Text("111111111").font(.title2.weight(.semibold).monospacedDigit())
-                                Text("占位").font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
+                        deviceID
                         accessCode
                     }
                 }
+                if cloud.signaling == nil {
+                    Text("通过 ID 接入需要 HTTPS 云平台或本机回环测试服务。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             } else {
-                hostStatus
                 verificationMenu
                 accessCode
             }
@@ -119,17 +128,59 @@ private struct IncomingCard: View {
                     DeviceFingerprintView(pin: pin).padding()
                 }
             }
+            if connections.idOnline {
+                Text("请将设备 ID 和验证码提供给连接方。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
 
     private var hostStatus: some View {
         HStack(spacing: 7) {
             Circle()
-                .fill(host.listening || host.connected ? DeskStyle.accent : Color.secondary)
+                .fill(host.listening || host.connected || connections.idOnline || connections.sameAccountOnline ? DeskStyle.accent : Color.secondary)
                 .frame(width: 7, height: 7)
                 .accessibilityHidden(true)
-            Text(host.status)
+            Text(incomingStatus)
                 .font(.callout.weight(.medium))
+        }
+    }
+
+    private var incomingStatus: String {
+        if host.connected { return host.status }
+        if connections.idOnline { return host.listening ? "\(host.status) · ID 在线" : "等待连接 · ID 在线" }
+        if connections.sameAccountOnline, !host.listening { return "等待同账号设备连接" }
+        if connections.idEnabled, !connections.directEnabled, host.canControlDesktop { return "正在准备 ID 接入…" }
+        return host.status
+    }
+
+    private var connectionMenu: some View {
+        HStack(spacing: 8) {
+            Text("连接方式").accessibilityHidden(true)
+            Menu {
+                ForEach(CloudConnections.AccessMode.allCases, id: \.self) { mode in
+                    Button { selectAccess(mode) } label: {
+                        if mode == connections.accessMode { Label(mode.title, systemImage: "checkmark") }
+                        else { Text(mode.title) }
+                    }
+                    .disabled(mode != .ip && !connections.canUseDeviceID)
+                }
+            } label: {
+                Text(connections.accessMode.title)
+            }
+            .accessibilityLabel("连接方式")
+            .accessibilityValue(Text(connections.accessMode.title))
+        }
+    }
+
+    private var deviceID: some View {
+        credentialColumn("设备 ID") {
+            if let id = cloud.localDevice?.publicId {
+                copyableCredential(id, label: "复制设备 ID", copiedLabel: "设备 ID 已复制")
+            } else {
+                Text(cloud.loading ? "正在读取…" : "未取得设备 ID")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -156,32 +207,22 @@ private struct IncomingCard: View {
             .accessibilityLabel("验证方式")
             .accessibilityValue(Text(modeTitle(host.mode)))
         }
-        .disabled(!host.listening)
-        .opacity(host.listening ? 1 : 0.48)
+        .disabled(!credentialsEnabled)
+        .opacity(credentialsEnabled ? 1 : 0.48)
     }
 
     private var accessCode: some View {
         credentialColumn(host.mode.usesTemporary ? "临时验证码" : "固定验证码") {
             if host.mode.usesTemporary {
-                HStack(spacing: 8) {
-                    Text(host.temporaryCode)
-                        .font(.title2.weight(.semibold).monospacedDigit())
-                        .textSelection(.enabled)
-                    Button {
-                        copy(host.temporaryCode)
-                    } label: {
-                        Image(systemName: copiedValue == host.temporaryCode ? "checkmark" : "doc.on.doc")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("复制临时验证码")
-                    .accessibilityLabel(copiedValue == host.temporaryCode ? "验证码已复制" : "复制临时验证码")
-                }
+                copyableCredential(host.temporaryCode, label: "复制临时验证码", copiedLabel: "验证码已复制")
             } else {
                 Text(host.fixedConfigured ? "已设置" : "未设置")
                     .font(.title2.weight(.semibold))
                     .foregroundStyle(.secondary)
             }
         }
+        .disabled(!credentialsEnabled)
+        .opacity(credentialsEnabled ? 1 : 0.48)
     }
 
     private func credentialColumn<Content: View>(_ title: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
@@ -190,8 +231,18 @@ private struct IncomingCard: View {
             content()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .disabled(!host.listening)
-        .opacity(host.listening ? 1 : 0.48)
+    }
+
+    private func copyableCredential(_ value: String, label: LocalizedStringKey, copiedLabel: LocalizedStringKey) -> some View {
+        HStack(spacing: 8) {
+            Text(value).font(.title2.weight(.semibold).monospacedDigit()).textSelection(.enabled)
+            Button { copy(value) } label: {
+                Image(systemName: copiedValue == value ? "checkmark" : "doc.on.doc")
+            }
+            .buttonStyle(.borderless)
+            .help(Text(label))
+            .accessibilityLabel(Text(copiedValue == value ? copiedLabel : label))
+        }
     }
 
     private func modeTitle(_ mode: CodeGate.Mode) -> LocalizedStringKey {
@@ -202,22 +253,25 @@ private struct IncomingCard: View {
         }
     }
 
-    private func setHosting(_ enabled: Bool) {
-        if !enabled {
-            host.stop()
-            return
-        }
-        host.refreshPermissions()
-        if host.canControlDesktop, host.mode.usesFixed, !host.fixedConfigured {
-            fixedCodeAction = .startHosting
+    private func setDirectAccess(_ enabled: Bool) {
+        if enabled, host.mode.usesFixed, !host.fixedConfigured {
+            fixedCodeAction = .startIP
         } else {
-            host.start()
+            connections.setDirectAccess(enabled)
+        }
+    }
+
+    private func selectAccess(_ mode: CloudConnections.AccessMode) {
+        if host.mode.usesFixed, !host.fixedConfigured {
+            fixedCodeAction = .changeAccess(mode)
+        } else {
+            connections.setAccessMode(mode)
         }
     }
 
     private func selectMode(_ mode: CodeGate.Mode) {
         if mode.usesFixed, !host.fixedConfigured {
-            fixedCodeAction = .changeMode(mode)
+            fixedCodeAction = .changeVerification(mode)
         } else {
             host.setMode(mode)
         }

@@ -86,10 +86,11 @@ final class CloudModel {
             let signedIn = try await api.login(username: username, password: password)
             try Task.checkCancellation()
             guard let expiration = signedIn.expiration, expiration > .now else { throw URLError(.badServerResponse) }
-            try await api.register(installation: self.installation, name: name.isEmpty ? "Mac" : name, token: signedIn.accessToken)
+            let local = try await api.register(installation: self.installation, name: name.isEmpty ? "Mac" : name, token: signedIn.accessToken)
             try Task.checkCancellation()
             try SecretStore.write(JSONEncoder().encode(signedIn), account: self.key(for: api.base))
             self.activate(signedIn, endpoint: api.base)
+            self.updateDevices([local] + self.devices.filter { $0.installationId != self.installation }, endpoint: api.base, session: signedIn)
             try await self.loadDevices(api, session: signedIn)
         }
     }

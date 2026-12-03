@@ -42,7 +42,7 @@ struct MainView: View {
                         } else if destination == .settings {
                             SettingsView(host: host, client: client, cloud: cloud, cloudConnections: cloudConnections)
                         } else {
-                            AssistanceView(host: host, client: client, cloudEnabled: cloud.enabled,
+                            AssistanceView(host: host, client: client, cloud: cloud, connections: cloudConnections,
                                            openSettings: { destination = .settings }) {
                                 scroll.scrollTo(AssistanceView.connectionFormID, anchor: .top)
                             }

@@ -25,6 +25,7 @@ final class RemoteCanvas: NSView {
     private var pointerSequence: UInt32 = 0
     private var lastMove: UInt64 = 0
     private var lastPointer: Wire.Pointer?
+    private var scrollRemainder = CGVector.zero
 
     init(client: ClientController) {
         self.client = client
@@ -77,6 +78,7 @@ final class RemoteCanvas: NSView {
 
     @objc private func releaseInput() {
         modifiers.removeAll()
+        scrollRemainder = .zero
         client?.input(.init(.releaseAll))
     }
 
@@ -115,12 +117,19 @@ final class RemoteCanvas: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard let pointer = point(event) else { return }
-        func delta(_ value: CGFloat) -> Int16 {
+        guard let client, client.canInput, let pointer = point(event) else { return }
+        // The wire uses pixels. Match the Windows viewer's 40 px per wheel tick.
+        let pixelsPerUnit: CGFloat = event.hasPreciseScrollingDeltas ? 1 : 40
+        func delta(_ value: CGFloat, remainder: inout CGFloat) -> Int16 {
             guard value.isFinite else { return 0 }
-            return Int16(min(Double(Int16.max), max(Double(Int16.min), value.rounded(.awayFromZero))))
+            let total = value + remainder
+            let whole = total.rounded(.towardZero)
+            remainder = total - whole
+            return Int16(min(CGFloat(Int16.max), max(CGFloat(Int16.min), whole)))
         }
-        client?.input(.init(.scroll, pointer: pointer, dx: delta(event.scrollingDeltaX), dy: delta(event.scrollingDeltaY)))
+        let dx = delta(event.scrollingDeltaX * pixelsPerUnit, remainder: &scrollRemainder.dx)
+        let dy = delta(event.scrollingDeltaY * pixelsPerUnit, remainder: &scrollRemainder.dy)
+        if dx != 0 || dy != 0 { client.input(.init(.scroll, pointer: pointer, dx: dx, dy: dy)) }
     }
 
     private func sendKey(_ event: NSEvent, down: Bool) {

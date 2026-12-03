@@ -123,7 +123,7 @@ final class ViewerSession: @unchecked Sendable {
                     }
                 case (_, .close):
                     _ = try message.decode(Wire.Empty.self)
-                    end(self.admissionPhase.map { QUICError.setup($0, QUICError.disconnected) })
+                    end(nil)
                 default: throw ClientError.unexpectedMessage
                 }
             } catch {

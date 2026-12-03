@@ -1,74 +1,131 @@
+import KRDeskCore
 import SwiftUI
 
 struct ViewerView: View {
     let client: ClientController
+    let window: ViewerWindowController
+    @Environment(\.dismissWindow) private var dismissWindow
+    @State private var showingFloatingMenu = false
     @State private var showingStreamSettings = false
+    @State private var showingConnectionInfo = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            ZStack {
-                Color.black
-                ViewerCanvas(client: client, configuration: client.configuration)
-                if client.configuration == nil {
-                    VStack(spacing: 10) {
-                        if (client.connecting && client.accessCodePrompt == nil) || client.active != nil {
-                            ProgressView().controlSize(.small).tint(.white)
-                        }
-                        Text(client.error.isEmpty ? client.status : client.error).foregroundStyle(.white)
+        ZStack {
+            Color.black
+            ViewerCanvas(client: client, configuration: client.configuration)
+            if client.configuration == nil {
+                VStack(spacing: 10) {
+                    if (client.connecting && client.accessCodePrompt == nil) || client.active != nil {
+                        ProgressView().controlSize(.small).tint(.white)
                     }
-                    .padding()
-                    .allowsHitTesting(false)
+                    Text(client.error.isEmpty ? client.status : client.error).foregroundStyle(.white)
+                }
+                .padding()
+                .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if showingConnectionInfo { connectionInfo }
+        }
+        .overlay {
+            if window.isFullScreen {
+                FloatingViewerMenu(isPresented: $showingFloatingMenu, onOpen: releaseRemoteInput) {
+                    VStack(alignment: .leading, spacing: 12) { menuItems }
+                        .buttonStyle(.plain)
+                        .padding(14)
                 }
             }
-            HStack {
-                Text(client.status)
-                Spacer()
-                if let active = client.active {
-                    Text(String(format: "%g Mbps · %d fps", Double(active.bitrate) / 1_000_000, active.fps))
-                }
-                if client.configuration != nil, !client.error.isEmpty { Text(client.error).foregroundStyle(.red) }
-                Text(client.stats)
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .padding(8)
         }
         .frame(minWidth: 750, minHeight: 340)
         .tint(DeskStyle.accent)
         .toolbar {
-            ToolbarItem {
-                Button {
-                    client.muted.toggle()
-                } label: {
-                    Label(client.muted ? "恢复远程声音" : "静音",
-                          systemImage: client.muted ? "speaker.slash" : "speaker.wave.2")
+            if !window.isFullScreen {
+                ToolbarItem {
+                    Menu { menuItems } label: { Label("远程控制菜单", systemImage: "ellipsis") }
+                        .menuIndicator(.hidden)
                 }
             }
-            ToolbarItem {
-                Button {
-                    showingStreamSettings.toggle()
-                } label: {
-                    Label("远程画质", systemImage: "slider.horizontal.3")
-                }
-                .disabled(client.active == nil)
-                .popover(isPresented: $showingStreamSettings, arrowEdge: .bottom) {
-                    VStack(alignment: .leading, spacing: 12) { StreamControls(client: client) }
-                        .padding()
-                        .frame(width: 300)
-                }
+        }
+        .toolbar(window.isFullScreen ? .hidden : .automatic, for: .windowToolbar)
+        .onChange(of: window.isFullScreen) { _, isFullScreen in
+            if !isFullScreen { showingFloatingMenu = false }
+        }
+        .onChange(of: client.viewerTermination, initial: true) { _, termination in
+            if termination != nil {
+                showingFloatingMenu = false
+                showingStreamSettings = false
             }
-            ToolbarItem {
-                Button("断开连接", systemImage: "xmark.circle", action: client.disconnect)
-                    .disabled(client.active == nil && !client.connecting)
+            window.updateSessionEnd()
+        }
+        .sheet(isPresented: $showingStreamSettings) {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("远程画质").font(.headline)
+                StreamControls(client: client).disabled(client.active == nil)
+                Button("完成") { showingStreamSettings = false }
+                    .keyboardShortcut(.defaultAction)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
             }
+            .padding(20)
+            .frame(width: 320)
         }
         .sheet(isPresented: Binding(get: { client.accessCodePrompt != nil }, set: { presented in
             if !presented { client.cancelAccessCodePrompt() }
         })) {
             AccessCodeSheet(client: client)
         }
-        .onDisappear(perform: client.disconnect)
     }
+
+    @ViewBuilder private var menuItems: some View {
+        Button {
+            showingFloatingMenu = false
+            client.muted.toggle()
+        } label: {
+            Label(client.muted ? "恢复远程声音" : "静音", systemImage: client.muted ? "speaker.slash" : "speaker.wave.2")
+        }
+        Button("远程画质", systemImage: "slider.horizontal.3") {
+            showingFloatingMenu = false
+            releaseRemoteInput()
+            showingStreamSettings = true
+        }
+        .disabled(client.active == nil)
+        Toggle("查看连接信息", isOn: Binding(get: { showingConnectionInfo }, set: {
+            showingConnectionInfo = $0
+            showingFloatingMenu = false
+        }))
+        Button(window.isFullScreen ? "退出全屏" : "进入全屏",
+               systemImage: window.isFullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") {
+            showingFloatingMenu = false
+            releaseRemoteInput()
+            window.toggleFullScreen()
+        }
+        .disabled(!window.canToggleFullScreen)
+        Divider()
+        Button("断开连接", systemImage: "xmark.circle", role: .destructive) {
+            showingFloatingMenu = false
+            client.disconnect()
+            dismissWindow(id: AppWindow.viewer)
+        }
+        .disabled(client.active == nil && !client.connecting)
+    }
+
+    private var connectionInfo: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(client.status)
+            if let active = client.active {
+                Text(String(format: "%g Mbps · %d fps", Double(active.bitrate) / 1_000_000, active.fps))
+            }
+            if !client.stats.isEmpty { Text(client.stats) }
+            if client.configuration != nil, !client.error.isEmpty { Text(client.error).foregroundStyle(.red) }
+        }
+        .font(.caption.monospacedDigit())
+        .foregroundStyle(.white)
+        .padding(10)
+        .background(.black.opacity(0.72), in: .rect(cornerRadius: 8))
+        .padding(12)
+        .allowsHitTesting(false)
+    }
+
+    private func releaseRemoteInput() { client.input(.init(.releaseAll)) }
 }
 
 private struct AccessCodeSheet: View {
@@ -81,7 +138,7 @@ private struct AccessCodeSheet: View {
         if let prompt = client.accessCodePrompt {
             VStack(alignment: .leading, spacing: 14) {
                 Text("输入访问验证码").font(.title2.bold())
-                LabeledContent("远程地址", value: prompt.address)
+                LabeledContent(prompt.isDeviceID ? "设备 ID" : "远程地址", value: prompt.address)
                 SecureField("访问验证码", text: $code)
                     .textFieldStyle(.roundedBorder)
                     .focused($codeFocused)

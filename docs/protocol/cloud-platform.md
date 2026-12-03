@@ -8,6 +8,7 @@ The cloud platform API lets clients sign in to an account and register devices. 
 - Request and response bodies use UTF-8 JSON. Send `Content-Type: application/json` with requests that have a body. The request body limit is 8 KiB. A `204` response has no body. Timestamps use RFC 3339 in UTC, with optional fractional seconds.
 - Send `Authorization: Bearer <access_token>` with protected requests. Store the token in the platform's credential store and use the server's `expires_at` to determine when it expires. Clear the local token and prompt for sign-in when the session expires or the server returns `401 unauthorized`. Exclude passwords and tokens from logs and diagnostics.
 - Installation IDs and server device IDs use canonical lowercase UUIDv4 strings with hyphens. Both values identify records.
+- The shareable device ID is `public_id`, a nine-digit decimal string starting with a nonzero digit. It identifies an installation on this cloud platform for remote assistance and is not an access credential.
 
 ## Endpoints
 
@@ -56,6 +57,7 @@ Demo sessions expire after 24 hours. Each sign-in creates an independent session
 {
   "id": "daf9199b-3f97-469b-bacd-b6b16e579e0b",
   "installation_id": "7cc25c84-6815-493f-951d-0d3d4c874861",
+  "public_id": "482735619",
   "name": "Living Room Mac",
   "platform": "macos",
   "created_at": "2026-12-02T02:00:00Z",
@@ -63,7 +65,8 @@ Demo sessions expire after 24 hours. Each sign-in creates an independent session
 }
 ```
 
-- The device list contains registrations for the current account, newest first. An empty list returns `{"devices":[]}`. The `updated_at` field records when the registration details were last updated. The `p2p_available` field reflects the current host lease for [same-account P2P connections](p2p.md).
+- The device list contains registrations for the current account, newest first. An empty list returns `{"devices":[]}`. The `updated_at` field records when the registration details were last updated. `p2p_online` indicates an active [P2P host lease](p2p.md). `p2p_available` indicates that the host is online and allows access from the same account.
+- The server allocates `public_id` once per account and installation UUID, including for existing registrations during migration. The mapping survives registration deletion, sign-out, and server restart. Signing in again under the same account and installation reuses it. Another account or a new installation gets a different number.
 - To unregister the local installation, delete by `installation_id`. To remove a device from the management UI, delete by the `id` returned in the device list. Repeating a deletion with the same valid ID returns `204`. The server returns the same response for an ID outside the current account and an ID that does not exist.
 - Removing a device deletes its registration record. Registering again after removal creates a new `id`. macOS, Windows and Android register the local installation after an explicit sign-in and unregister it before revoking the session during sign-out. Resuming a saved session only fetches the device list, so an installation removed from the management UI stays removed until the user signs in again.
 - Disabling cloud features pauses requests and hides the account and cloud devices. Clients retain the saved session for that API URL and resume it on re-enable while the token remains valid.
@@ -92,4 +95,4 @@ Missing, expired, or revoked tokens receive `401 unauthorized` with the `WWW-Aut
 
 ## Same-account remote connections
 
-macOS, Windows, and Android can use the device list to initiate a same-account connection to a macOS or Windows host. The host authenticates a one-time connection invitation before accepting desktop input or sending media. See the [P2P protocol](p2p.md) and the [connection architecture](connection-architecture.md).
+macOS, Windows, and Android can use the device list to initiate a same-account connection to a macOS or Windows host. macOS also supports remote assistance by entering a shareable device ID and the host's access code. Both devices must be signed in to the same cloud platform. The host authenticates a one-time connection invitation before accepting desktop input or sending media. See the [P2P protocol](p2p.md) and the [connection architecture](connection-architecture.md).

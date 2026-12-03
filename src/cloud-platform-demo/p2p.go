@@ -19,17 +19,31 @@ const invitationLifetime = 30 * time.Second
 type presence struct {
 	token   string
 	expires time.Time
+	access  hostAccess
 }
+type hostAccess struct {
+	SameAccount bool `json:"allow_same_account"`
+	Assistance  bool `json:"allow_assistance"`
+}
+
+func (a hostAccess) permits(i *invitation) bool {
+	if i.RequiresCode {
+		return a.Assistance
+	}
+	return a.SameAccount
+}
+
 type invitation struct {
-	ID                       string          `json:"id"`
-	Source                   string          `json:"source_id"`
-	Target                   string          `json:"target_id"`
-	Expires                  time.Time       `json:"expires_at"`
-	Offer                    json.RawMessage `json:"offer"`
-	Answer                   json.RawMessage `json:"answer,omitempty"`
-	State                    string          `json:"state"`
-	sourceToken, targetToken string
-	account                  uint
+	ID                           string          `json:"id"`
+	Source                       string          `json:"source_id"`
+	Target                       string          `json:"target_id"`
+	Expires                      time.Time       `json:"expires_at"`
+	Offer                        json.RawMessage `json:"offer"`
+	Answer                       json.RawMessage `json:"answer,omitempty"`
+	State                        string          `json:"state"`
+	RequiresCode                 bool            `json:"requires_code,omitempty"`
+	sourceToken, targetToken     string
+	sourceAccount, targetAccount uint
 }
 type rendezvous struct {
 	mu      sync.Mutex
@@ -91,7 +105,8 @@ func (r *rendezvous) live(token, id string, owner uint) bool {
 func (r *rendezvous) valid(i *invitation) bool {
 	p := r.online[i.Target]
 	return time.Now().Before(i.Expires) && time.Now().Before(p.expires) && p.token == i.targetToken &&
-		r.live(i.sourceToken, i.Source, i.account) && r.live(i.targetToken, i.Target, i.account)
+		p.access.permits(i) &&
+		r.live(i.sourceToken, i.Source, i.sourceAccount) && r.live(i.targetToken, i.Target, i.targetAccount)
 }
 
 func (r *rendezvous) prune() {
@@ -102,13 +117,20 @@ func (r *rendezvous) prune() {
 		}
 	}
 	for id, i := range r.invites {
-		if !now.Before(i.Expires) {
+		if !now.Before(i.Expires) || r.online[i.Target].token != i.targetToken {
 			delete(r.invites, id)
 		}
 	}
 }
 
 func (r *rendezvous) announce(c fiber.Ctx) error {
+	// An announcement from a legacy host opts in to same-account access.
+	input := hostAccess{SameAccount: true}
+	if len(c.Body()) > 0 {
+		if err := readJSON(c, &input); err != nil {
+			return err
+		}
+	}
 	active := currentSession(c)
 	var d device
 	if active.DeviceID == "" || r.db.First(&d, "id = ? AND account_id = ? AND platform IN ?", active.DeviceID, active.AccountID, []string{"macos", "windows"}).Error != nil {
@@ -123,7 +145,7 @@ func (r *rendezvous) announce(c fiber.Ctx) error {
 	if len(r.online) >= 4096 && r.online[d.ID].token == "" {
 		return apiError{429, "p2p_capacity", "Online device limit reached."}
 	}
-	r.online[d.ID] = presence{active.TokenHash, time.Now().Add(presenceLifetime)}
+	r.updatePresence(d.ID, presence{token: active.TokenHash, expires: time.Now().Add(presenceLifetime), access: input})
 	return c.Status(204).Send(nil)
 }
 
@@ -132,16 +154,30 @@ func (r *rendezvous) offline(c fiber.Ctx) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.online[active.DeviceID].token == active.TokenHash {
-		delete(r.online, active.DeviceID)
+		r.updatePresence(active.DeviceID, presence{})
 	}
 	return c.Status(204).Send(nil)
 }
 
-func (r *rendezvous) available(d device) bool {
+func (r *rendezvous) updatePresence(targetID string, p presence) {
+	if p.token == "" || (!p.access.SameAccount && !p.access.Assistance) {
+		delete(r.online, targetID)
+	} else {
+		r.online[targetID] = p
+	}
+	for id, i := range r.invites {
+		if i.Target == targetID && (p.token != i.targetToken || !p.access.permits(i)) {
+			delete(r.invites, id)
+		}
+	}
+}
+
+func (r *rendezvous) status(d device) (online, sameAccountAvailable bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	p := r.online[d.ID]
-	return time.Now().Before(p.expires) && r.live(p.token, d.ID, d.AccountID)
+	online = time.Now().Before(p.expires) && r.live(p.token, d.ID, d.AccountID)
+	return online, online && p.access.SameAccount
 }
 
 func validDescription(raw json.RawMessage) bool {
@@ -175,29 +211,48 @@ func validSecret(value string) bool {
 
 func (r *rendezvous) offer(c fiber.Ctx) error {
 	var input struct {
-		Target string          `json:"target_id"`
-		Offer  json.RawMessage `json:"offer"`
+		Target       string          `json:"target_id"`
+		PublicTarget string          `json:"target_public_id"`
+		Offer        json.RawMessage `json:"offer"`
 	}
 	if err := readJSON(c, &input); err != nil {
 		return err
 	}
-	if !isUUIDv4(input.Target) || !validDescription(input.Offer) {
+	assistance := input.PublicTarget != ""
+	if !validDescription(input.Offer) || (assistance && (input.Target != "" || !validDeviceNumber(input.PublicTarget))) ||
+		(!assistance && !isUUIDv4(input.Target)) {
 		return apiError{400, "invalid_offer", "Invalid P2P offer."}
 	}
 	active := currentSession(c)
 	if active.DeviceID == "" {
 		return apiError{403, "device_not_bound", "Bind the local registration first."}
 	}
-	if active.DeviceID == input.Target {
+	target, owner := input.Target, active.AccountID
+	if assistance {
+		var d device
+		err := devicesWithNumber(r.db).First(&d, "device_numbers.public_id = ?", input.PublicTarget).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return hostUnavailable()
+		}
+		if err != nil {
+			return err
+		}
+		target, owner = d.ID, d.AccountID
+	}
+	if active.DeviceID == target {
 		return apiError{400, "invalid_target", "Cannot connect to this device itself."}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.prune()
-	p := r.online[input.Target]
-	i := &invitation{ID: uuid.NewString(), Source: active.DeviceID, Target: input.Target, Expires: time.Now().UTC().Add(invitationLifetime), Offer: input.Offer, State: "pending", sourceToken: active.TokenHash, targetToken: p.token, account: active.AccountID}
+	p := r.online[target]
+	i := &invitation{
+		ID: uuid.NewString(), Source: active.DeviceID, Target: target, Expires: time.Now().UTC().Add(invitationLifetime),
+		Offer: input.Offer, State: "pending", RequiresCode: assistance,
+		sourceToken: active.TokenHash, targetToken: p.token, sourceAccount: active.AccountID, targetAccount: owner,
+	}
 	if !r.valid(i) {
-		return apiError{404, "host_unavailable", "The host is unavailable."}
+		return hostUnavailable()
 	}
 	if len(r.invites) >= 4096 {
 		return apiError{429, "p2p_capacity", "Invitation limit reached."}
@@ -211,14 +266,19 @@ func (r *rendezvous) offer(c fiber.Ctx) error {
 	return c.Status(201).JSON(i)
 }
 
+func hostUnavailable() apiError {
+	return apiError{404, "host_unavailable", "The host is unavailable."}
+}
+
 func (r *rendezvous) pending(c fiber.Ctx) error {
 	active := currentSession(c)
+	includeAssistance := c.Query("include_assistance") == "true"
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.prune()
 	out := make([]*invitation, 0)
 	for _, i := range r.invites {
-		if i.targetToken == active.TokenHash && i.State == "pending" && r.valid(i) {
+		if i.targetToken == active.TokenHash && i.State == "pending" && (!i.RequiresCode || includeAssistance) && r.valid(i) {
 			out = append(out, i)
 		}
 	}
@@ -244,8 +304,9 @@ func (r *rendezvous) get(c fiber.Ctx) error {
 }
 func (r *rendezvous) answer(c fiber.Ctx) error {
 	var input struct {
-		Accept bool            `json:"accept"`
-		Answer json.RawMessage `json:"answer"`
+		Accept       bool            `json:"accept"`
+		Answer       json.RawMessage `json:"answer"`
+		RequiresCode bool            `json:"requires_code"`
 	}
 	if err := readJSON(c, &input); err != nil {
 		return err
@@ -261,6 +322,9 @@ func (r *rendezvous) answer(c fiber.Ctx) error {
 	}
 	if i.State != "pending" {
 		return apiError{409, "invalid_invitation_state", "Invitation has already been answered."}
+	}
+	if input.RequiresCode != i.RequiresCode {
+		return apiError{400, "invalid_answer", "Answer must acknowledge the invitation authentication mode."}
 	}
 	if input.Accept {
 		var host struct{ Pin string }

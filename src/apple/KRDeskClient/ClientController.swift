@@ -81,6 +81,7 @@ final class ClientController {
     private(set) var stats = ""
     private(set) var status = "可以连接"
     private(set) var error = ""
+    private(set) var viewerTermination: ViewerTermination?
     private(set) var deviceConfirmation: DeviceConfirmation?
     private(set) var accessCodePrompt: AccessCodePrompt?
     private(set) var recentDevices: [RecentDevice] = ClientController.loadRecentDevices()
@@ -91,8 +92,14 @@ final class ClientController {
         let pin: DevicePin
     }
 
+    struct ViewerTermination: Equatable {
+        let id = UUID()
+        let error: String?
+    }
+
     struct AccessCodePrompt {
         let address: String
+        var isDeviceID = false
         var error: String?
         var submitting = false
     }
@@ -112,6 +119,13 @@ final class ClientController {
         static func credentialKey(for target: Target, pin: DevicePin) -> String {
             "viewer-code-v1:\(target.key):\(pin.storageValue)"
         }
+    }
+
+    private struct CloudAssistance {
+        let deviceID: String
+        let credentialKey: String
+        let settings: Wire.Settings
+        let connect: @MainActor () async throws -> (any SessionConnection, Wire.Authentication)
     }
 
     private enum CodeSource { case supplied, entered, saved }
@@ -135,6 +149,8 @@ final class ClientController {
     private let connectionProvider: any ViewerConnectionProvider
     private var pendingConnection: PendingConnection?
     private var codeConnection: DirectConnection?
+    @ObservationIgnored private var assistance: CloudAssistance?
+    @ObservationIgnored private var assistanceTask: Task<Void, Never>?
     @ObservationIgnored private var codeToRemember: String?
     let layer = AVSampleBufferDisplayLayer()
 
@@ -170,14 +186,10 @@ final class ClientController {
         return prepareDirectConnection(request)
     }
 
-    func connectDirect(cloudEnabled: Bool) -> Bool {
+    func connectDirect() -> Bool {
         guard !connecting, session == nil else { return false }
         error = ""
         let value = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cloudEnabled, !value.isEmpty, value.utf8.allSatisfy({ (48...57).contains($0) }) {
-            error = "设备 ID 连接尚未开放。请选择「我的设备」，或输入远程地址。"
-            return false
-        }
         guard let target = Target(endpoint: value) else {
             error = "请输入有效的远程地址，例如 127.0.0.1:11111。"
             return false
@@ -240,12 +252,15 @@ final class ClientController {
     }
 
     func submitAccessCode(_ code: String, remember: Bool) {
-        guard let direct = codeConnection, accessCodePrompt?.submitting == false,
-              (1...64).contains(code.utf8.count) else { return }
+        guard accessCodePrompt?.submitting == false, (1...64).contains(code.utf8.count) else { return }
         accessCodePrompt?.submitting = true
         accessCodePrompt?.error = nil
         codeToRemember = remember ? code : nil
-        _ = startDirectSession(direct, code: code, source: .entered)
+        if let assistance {
+            startAssistance(assistance, code: code, source: .entered)
+        } else if let direct = codeConnection {
+            _ = startDirectSession(direct, code: code, source: .entered)
+        }
     }
 
     func cancelAccessCodePrompt() {
@@ -253,6 +268,7 @@ final class ClientController {
     }
 
     private func requestAccessCode(for direct: DirectConnection, error: String? = nil) {
+        viewerTermination = nil
         codeConnection = direct
         accessCodePrompt = AccessCodePrompt(address: direct.target.address, error: error)
         connecting = true
@@ -267,8 +283,7 @@ final class ClientController {
                            direct: direct, codeSource: source)
             return true
         } catch {
-            reset()
-            self.error = error.localizedDescription
+            finishConnection(error: error)
             return false
         }
     }
@@ -281,13 +296,61 @@ final class ClientController {
         return true
     }
 
+    func connectAssistance(deviceID: String, endpoint: URL,
+                           connect: @escaping @MainActor () async throws -> (any SessionConnection, Wire.Authentication)) -> Bool {
+        guard !connecting, session == nil, let settings = requested() else { return false }
+        error = ""
+        let request = CloudAssistance(deviceID: deviceID, credentialKey: "viewer-assistance-v1:\(endpoint.absoluteString):\(deviceID)",
+                                      settings: settings, connect: connect)
+        viewerTermination = nil
+        cloudSession = true
+        connecting = true
+        if let code = Self.savedCode(for: request.credentialKey) {
+            startAssistance(request, code: code, source: .saved)
+        } else {
+            promptForAssistance(request)
+        }
+        return true
+    }
+
+    private func promptForAssistance(_ request: CloudAssistance, error: String? = nil) {
+        assistance = request
+        cloudSession = true
+        connecting = true
+        accessCodePrompt = AccessCodePrompt(address: request.deviceID, isDeviceID: true, error: error)
+        status = "等待输入访问验证码…"
+    }
+
+    private func startAssistance(_ request: CloudAssistance, code: String, source: CodeSource) {
+        let id = UUID()
+        epoch = id
+        status = "正在建立 P2P 连接…"
+        assistanceTask = Task {
+            do {
+                let (link, invitationAuth) = try await request.connect()
+                guard epoch == id, !Task.isCancelled else { link.stop(); return }
+                assistanceTask = nil
+                var authentication = invitationAuth
+                authentication.code = code
+                installSession(link, authentication: authentication, settings: request.settings,
+                               assistance: request, codeSource: source)
+            } catch {
+                guard epoch == id, !Task.isCancelled else { return }
+                finishConnection(error: error)
+            }
+        }
+    }
+
     func disconnectCloud() {
         if cloudSession { disconnect() }
     }
 
     private func installSession(_ link: any SessionConnection, authentication: Wire.Authentication,
-                                settings: Wire.Settings, direct: DirectConnection? = nil, codeSource: CodeSource = .supplied) {
+                                settings: Wire.Settings, direct: DirectConnection? = nil, assistance: CloudAssistance? = nil,
+                                codeSource: CodeSource = .supplied) {
         let id = UUID()
+        let credentialKey = direct?.credentialKey ?? assistance?.credentialKey
+        viewerTermination = nil
         epoch = id
         let viewer = ViewerSession(link: link, authentication: authentication, settings: settings)
         session = viewer
@@ -303,15 +366,14 @@ final class ClientController {
                 guard let self, self.epoch == id else { return }
                 self.active = actual
                 self.supportsTextInput = textInput
-                if let direct {
-                    self.recordConnection(to: direct.target)
-                    if let code = self.codeToRemember {
-                        do { try Self.saveCode(code, for: direct.credentialKey) }
-                        catch { self.error = "无法记住访问验证码（\(error.localizedDescription)）。" }
-                    }
+                if let direct { self.recordConnection(to: direct.target) }
+                if let credentialKey, let code = self.codeToRemember {
+                    do { try Self.saveCode(code, for: credentialKey) }
+                    catch { self.error = "无法记住访问验证码（\(error.localizedDescription)）。" }
                 }
                 self.codeToRemember = nil
                 self.codeConnection = nil
+                self.assistance = nil
                 self.accessCodePrompt = nil
                 self.connecting = false
                 self.status = "正在等待画面…"
@@ -348,15 +410,15 @@ final class ClientController {
         }, closed: { [weak self] error in
             DispatchQueue.main.async {
                 guard let self, self.epoch == id else { return }
-                if let direct, codeSource != .supplied, self.active == nil,
+                if let credentialKey, codeSource != .supplied, self.active == nil,
                    case .result(.invalidCode)? = error as? ClientError {
-                    if codeSource == .saved { try? Self.removeCode(for: direct.credentialKey) }
+                    if codeSource == .saved { try? Self.removeCode(for: credentialKey) }
                     self.reset(keepingCodePrompt: true)
-                    self.requestAccessCode(for: direct, error: error?.localizedDescription)
+                    if let direct { self.requestAccessCode(for: direct, error: error?.localizedDescription) }
+                    if let assistance { self.promptForAssistance(assistance, error: error?.localizedDescription) }
                     return
                 }
-                self.reset()
-                if let error { self.error = error.localizedDescription }
+                self.finishConnection(error: error)
             }
         })
         viewer.setMuted(muted)
@@ -371,7 +433,20 @@ final class ClientController {
 
     func disconnect() {
         session?.stop()
+        finishConnection()
+    }
+
+    func viewerWindowClosed() {
+        if canShowViewer { disconnect() }
+        viewerTermination = nil
+    }
+
+    private func finishConnection(error: Error? = nil) {
+        let wasShowingViewer = canShowViewer
+        let message = error?.localizedDescription
         reset()
+        if let message { self.error = message }
+        if wasShowingViewer { viewerTermination = ViewerTermination(error: message) }
     }
 
     func input(_ input: Wire.Input) { if canInput { session?.input(input) } }
@@ -485,6 +560,9 @@ final class ClientController {
         pendingConnection = nil
         deviceConfirmation = nil
         codeConnection = nil
+        assistance = nil
+        assistanceTask?.cancel()
+        assistanceTask = nil
         if !keepingCodePrompt { accessCodePrompt = nil }
         codeToRemember = nil
         session = nil

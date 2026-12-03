@@ -46,8 +46,6 @@ final class HostController {
             fixed = try FixedCode.load()
             fixedConfigured = fixed != nil
         } catch { self.error = error.localizedDescription }
-
-        if UserDefaults.standard.bool(forKey: "hostEnabled") { start() }
     }
 
     func start() {
@@ -91,21 +89,23 @@ final class HostController {
         }
     }
 
-    func stop(persist: Bool = true) {
+    func stop(error: Error? = nil) {
         listenerID = nil
         listener?.stop()
         listener = nil
         permissionTimer?.invalidate()
         permissionTimer = nil
         let open = sessions.values.filter { !$0.isCloud }
-        for session in open { session.terminate() }
+        for session in open {
+            if let error { session.terminate(error: error) }
+            else { session.disconnect() }
+        }
         listening = false
         if !connected { updateInactiveStatus() }
-        if persist { UserDefaults.standard.set(false, forKey: "hostEnabled") }
     }
 
     func disconnect() {
-        if let current { sessions[current]?.terminate() }
+        if let current { sessions[current]?.disconnect() }
     }
 
     func setMode(_ requested: CodeGate.Mode) {
@@ -210,7 +210,7 @@ final class HostController {
             current = id
             connected = true
             temporaryCode = gate.temporaryCode
-            status = "远程会话已连接"
+            status = sessions[id]?.isCloud == true ? "云平台远程会话已连接" : "远程会话已连接"
         }
         return result
     }
@@ -242,21 +242,20 @@ final class HostController {
         session.start()
     }
 
-    func stopCloud(unavailable: Bool = false) {
-        for session in sessions.values.filter(\.isCloud) {
-            if unavailable { session.desktopUnavailable() } else { session.terminate() }
+    func stopCloud(unavailable: Bool = false, assistance: Bool? = nil) {
+        for session in sessions.values.filter({ $0.isCloud && (assistance == nil || $0.isAssistance == assistance) }) {
+            if unavailable { session.desktopUnavailable() } else { session.disconnect() }
         }
     }
 
     private func changed(_ state: IncomingConnectionState, port: UInt16) {
         switch state {
         case .ready:
-            UserDefaults.standard.set(true, forKey: "hostEnabled")
             UserDefaults.standard.set(Int(port), forKey: "hostPort")
             updateListeningStatus()
         case .failed(let error):
+            stop(error: error)
             self.error = "UDP \(port): \(error.localizedDescription)"
-            stop(persist: false)
         case .waiting(let error):
             self.error = "UDP \(port): \(error.localizedDescription)"
         }

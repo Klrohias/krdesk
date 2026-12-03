@@ -84,7 +84,12 @@ func openDatabase(path string) (*gorm.DB, error) {
 		return nil, err
 	}
 	pool.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&account{}, &session{}, &device{}); err != nil {
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.AutoMigrate(&account{}, &session{}, &device{}, &deviceNumber{}); err != nil {
+			return err
+		}
+		return backfillDeviceNumbers(tx)
+	}); err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("migrate SQLite: %w", err)
 	}

@@ -7,6 +7,7 @@ final class HostSession {
     private let link: any SessionConnection
     private let cloud: CloudAdmission?
     var isCloud: Bool { cloud != nil }
+    var isAssistance: Bool { cloud?.codeSource != nil }
     private weak var host: HostController?
     private var stage = Stage.hello
     private var capture: DesktopCapture?
@@ -62,6 +63,12 @@ final class HostSession {
         terminate(gracefully: true)
     }
 
+    func disconnect() {
+        guard stage != .closed else { return }
+        link.send(.close, Wire.Empty())
+        terminate(gracefully: true)
+    }
+
     func terminate(error: Error? = nil, gracefully: Bool = false) {
         guard stage != .closed else { return }
         stage = .closed
@@ -99,7 +106,13 @@ final class HostSession {
                 let auth = try message.decode(Wire.Authentication.self)
                 let result: Wire.Result
                 if let cloud {
-                    result = cloud.matches(auth) ? host.admitCloud(for: id) : .invalidCode
+                    if !cloud.matches(auth) {
+                        result = .invalidCode
+                    } else if let source = cloud.codeSource {
+                        result = host.admit(auth.code, from: source, for: id)
+                    } else {
+                        result = host.admitCloud(for: id)
+                    }
                 } else {
                     result = auth.cloudSession.isEmpty && auth.cloudProof.isEmpty
                         ? host.admit(auth.code, from: address, for: id) : .invalidCode
@@ -187,13 +200,14 @@ final class HostSession {
 struct CloudAdmission: Sendable {
     let invitation: String
     let proof: String
+    let codeSource: String?
     let permitted: @MainActor @Sendable () -> Bool
 
     @MainActor
     func matches(_ auth: Wire.Authentication) -> Bool {
         let expected = Array(proof.utf8)
         let supplied = Array(auth.cloudProof.utf8)
-        return permitted() && auth.code.isEmpty && auth.cloudSession == invitation && expected.count == supplied.count &&
+        return permitted() && (codeSource != nil || auth.code.isEmpty) && auth.cloudSession == invitation && expected.count == supplied.count &&
             zip(expected, supplied).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
     }
 }

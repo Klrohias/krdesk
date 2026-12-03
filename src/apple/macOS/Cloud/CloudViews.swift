@@ -25,14 +25,15 @@ struct CloudSettingsView: View {
                 Text("请输入 HTTPS 地址。本机或局域网的测试服务可使用 HTTP。")
                     .font(.caption).foregroundStyle(.red)
             }
-            Toggle("允许同账号设备控制本机", isOn: Binding(get: { connections.hosting }, set: connections.setHosting))
-                .toggleStyle(.switch)
+            Toggle("允许同账号设备连接本机", isOn: Binding(get: { connections.sameAccountEnabled }, set: connections.setSameAccountAccess))
+                .toggleStyle(.checkbox)
                 .disabled(!cloud.available)
+            Text("开启后，同账号设备可从「我的设备」免验证码连接，关闭 IP 直连或设备 ID 接入也不影响。")
+                .font(.caption).foregroundStyle(.secondary)
             if cloud.enabled, cloud.session != nil, cloud.signaling == nil {
                 Text("云直连需要 HTTPS，或使用本机回环地址联调。")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if let error = connections.hostError { Text(error).font(.caption).foregroundStyle(.red) }
         }
         .onAppear { address = cloud.address }
     }
