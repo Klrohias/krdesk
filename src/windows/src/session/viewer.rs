@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -40,7 +43,8 @@ pub enum ViewerTarget {
     },
     Cloud {
         credentials: Credentials,
-        device: uuid::Uuid,
+        target: p2p::Target,
+        access_code: String,
     },
 }
 
@@ -59,6 +63,13 @@ pub enum ViewEvent {
     },
     Detail(String),
     DesktopSwitching(bool),
+    Stats(ViewStats),
+}
+
+pub struct ViewStats {
+    pub rtt_ms: u128,
+    pub decoded_fps: f64,
+    pub received_mbps: f64,
 }
 
 pub enum ViewCommand {
@@ -81,12 +92,15 @@ pub async fn viewer(
         let (peer, auth) = match options.target {
             ViewerTarget::Cloud {
                 credentials,
-                device,
+                target,
+                access_code,
             } => {
-                p2p::dial(credentials, device, |message| {
+                let (peer, mut auth) = p2p::dial(credentials, target, |message| {
                     let _ = events.send(ViewEvent::Detail(message.to_owned()));
                 })
-                .await?
+                .await?;
+                auth.code = access_code;
+                (peer, auth)
             }
             ViewerTarget::Direct {
                 target,
@@ -240,6 +254,7 @@ fn decode_worker(
     mut commands: mpsc::Receiver<DecodeCommand>,
     events: &mpsc::Sender<DecodeEvent>,
     images: &watch::Sender<Option<Arc<RenderImage>>>,
+    decoded_frames: &AtomicU64,
 ) -> Result<()> {
     let _mf = MediaFoundation::start()?;
     let mut decoder = None;
@@ -275,6 +290,7 @@ fn decode_worker(
                             let rendered =
                                 Arc::new(RenderImage::new([image::Frame::new(image)].to_vec()));
                             images.send_replace(Some(rendered));
+                            decoded_frames.fetch_add(1, Ordering::Relaxed);
                             if !presented {
                                 presented = true;
                                 if events
@@ -328,6 +344,7 @@ struct ActiveViewer {
     events: Events,
     decode: mpsc::Sender<DecodeCommand>,
     decoded: mpsc::Receiver<DecodeEvent>,
+    decoded_frames: Arc<AtomicU64>,
     generation: u32,
     expected: Option<u32>,
     last_submitted: Option<u32>,
@@ -359,8 +376,10 @@ impl ActiveViewer {
     ) -> Self {
         let (decode, outgoing) = mpsc::channel(4);
         let (incoming, decoded) = mpsc::channel(8);
+        let decoded_frames = Arc::new(AtomicU64::new(0));
+        let worker_frames = decoded_frames.clone();
         thread::spawn(move || {
-            if let Err(error) = decode_worker(outgoing, &incoming, &images) {
+            if let Err(error) = decode_worker(outgoing, &incoming, &images, &worker_frames) {
                 let _ = incoming.blocking_send(DecodeEvent::Failed(format!("{error:#}")));
             }
         });
@@ -370,6 +389,7 @@ impl ActiveViewer {
             events,
             decode,
             decoded,
+            decoded_frames,
             generation: 0,
             expected: None,
             last_submitted: None,
@@ -403,9 +423,12 @@ impl ActiveViewer {
         let mut recoveries = JoinSet::new();
         let mut timer = time::interval(Duration::from_millis(5));
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut ping = time::interval(Duration::from_secs(2));
+        let period = Duration::from_secs(2);
+        let mut ping = time::interval_at(time::Instant::now() + period, period);
+        ping.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut sequence = 0u32;
-        let mut sent_ping = Instant::now();
+        let mut sampled_at = Instant::now();
+        let mut received = self.peer.stats().udp_rx.bytes;
         while !*stop.borrow() {
             tokio::select! {
                 _ = stop.changed() => break,
@@ -443,12 +466,7 @@ impl ActiveViewer {
                                 ensure!(status.desktop() == pb::Desktop::Available, "主机桌面不可用，会话已结束");
                             }
                         }
-                        ControlType::Pong => {
-                            if record.decode::<pb::Clock>()?.sequence == sequence {
-                                let rtt = sent_ping.elapsed().as_millis();
-                                let _ = self.events.send(ViewEvent::Detail(format!("网络往返 {rtt} ms")));
-                            }
-                        }
+                        ControlType::Pong => { record.decode::<pb::Clock>()?; }
                         _ => bail!("主控收到不适用于当前会话的控制记录"),
                     }
                 }
@@ -490,7 +508,17 @@ impl ActiveViewer {
                 },
                 _ = ping.tick() => {
                     sequence = sequence.wrapping_add(1);
-                    sent_ping = Instant::now();
+                    let now = Instant::now();
+                    let elapsed = now.duration_since(sampled_at).as_secs_f64().max(0.001);
+                    let bytes = self.peer.stats().udp_rx.bytes;
+                    let frames = self.decoded_frames.swap(0, Ordering::Relaxed);
+                    let _ = self.events.send(ViewEvent::Stats(ViewStats {
+                        rtt_ms: self.peer.rtt().as_millis(),
+                        decoded_fps: frames as f64 / elapsed,
+                        received_mbps: bytes.saturating_sub(received) as f64 * 8. / elapsed / 1_000_000.,
+                    }));
+                    sampled_at = now;
+                    received = bytes;
                     send(stream, ControlType::Ping, &pb::Clock { sequence }).await?;
                 }
                 _ = timer.tick() => self.tick(stream).await?,

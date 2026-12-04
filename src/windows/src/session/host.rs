@@ -36,6 +36,7 @@ mod cloud_host;
 
 pub struct HostOptions {
     pub port: u16,
+    pub cloud_only: bool,
     pub mode: CodeMode,
     pub fixed_code: String,
 }
@@ -70,7 +71,7 @@ pub async fn host(
     let identity = transport::Store::local()?.identity()?;
     let gate = Gate::new(options.mode, &options.fixed_code);
     run_host(
-        options.port,
+        (!options.cloud_only).then_some(options.port),
         identity,
         gate,
         Scope::User,
@@ -82,7 +83,7 @@ pub async fn host(
 }
 
 pub async fn run_host(
-    port: u16,
+    port: Option<u16>,
     identity: transport::Identity,
     gate: Gate,
     scope: Scope,
@@ -90,10 +91,14 @@ pub async fn run_host(
     events: Events,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
-    let endpoint = identity
-        .listen(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)))
-        .or_else(|_| identity.listen(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))))
-        .context("无法监听所选 UDP 端口")?;
+    let endpoint = port
+        .map(|port| {
+            identity
+                .listen(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)))
+                .or_else(|_| identity.listen(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))))
+                .context("无法监听所选 UDP 端口")
+        })
+        .transpose()?;
     let _ = events.send(HostEvent::Ready {
         fingerprint: identity.pin.display(),
         code: gate.temporary().map(str::to_owned),
@@ -108,7 +113,9 @@ pub async fn run_host(
         events.clone(),
         stop.clone(),
     ));
-    if scope == Scope::Console {
+    if scope == Scope::Console
+        && let Some(endpoint) = &endpoint
+    {
         let bound = endpoint.local_addr()?;
         let events = events.clone();
         let pin = identity.pin;
@@ -126,7 +133,12 @@ pub async fn run_host(
         tokio::select! {
             _ = stop.changed() => break,
             _ = sessions.join_next(), if !sessions.is_empty() => {},
-            incoming = endpoint.accept() => {
+            incoming = async {
+                match &endpoint {
+                    Some(endpoint) => endpoint.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 let Some(incoming) = incoming else { break };
                 let Ok(permit) = limit.clone().try_acquire_owned() else { incoming.refuse(); continue };
                 if !incoming.remote_address_validated() && incoming.may_retry() {
@@ -152,7 +164,9 @@ pub async fn run_host(
         while sessions.join_next().await.is_some() {}
     })
     .await;
-    endpoint.close(0u32.into(), b"host stopped");
+    if let Some(endpoint) = endpoint {
+        endpoint.close(0u32.into(), b"host stopped");
+    }
     Ok(())
 }
 
@@ -251,11 +265,7 @@ async fn serve(
                 .map_err(|_| anyhow::anyhow!("主机认证状态不可用"))?;
             let result = match cloud {
                 Some(proof) => {
-                    if proof.verify(&auth) {
-                        guard.admit_verified(available)
-                    } else {
-                        pb::Result::InvalidCode
-                    }
+                    proof.admit(&mut guard, &auth, peer.remote_address().ip(), available)
                 }
                 None if auth.cloud_session.is_empty() && auth.cloud_proof.is_empty() => guard
                     .admit(

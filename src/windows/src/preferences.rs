@@ -54,6 +54,11 @@ pub enum RecentTarget {
         device: Uuid,
         name: String,
     },
+    Assistance {
+        base: String,
+        account: String,
+        public_id: String,
+    },
 }
 
 impl RecentTarget {
@@ -61,10 +66,11 @@ impl RecentTarget {
         match self {
             Self::Direct(target) => target.display(),
             Self::Cloud { name, .. } => name.clone(),
+            Self::Assistance { public_id, .. } => public_id.clone(),
         }
     }
 
-    fn same_device(&self, other: &Self) -> bool {
+    pub fn same_device(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Direct(a), Self::Direct(b)) => a.same_endpoint(b),
             (
@@ -81,6 +87,18 @@ impl RecentTarget {
                     ..
                 },
             ) => base == other_base && account == other_account && device == other_device,
+            (
+                Self::Assistance {
+                    base,
+                    account,
+                    public_id,
+                },
+                Self::Assistance {
+                    base: other_base,
+                    account: other_account,
+                    public_id: other_id,
+                },
+            ) => base == other_base && account == other_account && public_id == other_id,
             _ => false,
         }
     }
@@ -121,6 +139,8 @@ pub struct Preferences {
     pub fps: u32,
     pub cloud_enabled: bool,
     pub cloud_hosting: Option<CloudHostAccount>,
+    pub assistance_account: Option<CloudHostAccount>,
+    pub incoming_mode: IncomingMode,
     pub cloud_address: String,
     pub installation: Uuid,
     pub recent: Vec<RecentDevice>,
@@ -130,6 +150,15 @@ pub struct Preferences {
 pub struct CloudHostAccount {
     pub base: String,
     pub account: String,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IncomingMode {
+    #[default]
+    Ip,
+    IpAndId,
+    Id,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -151,6 +180,8 @@ impl Default for Preferences {
             fps: quality.fps,
             cloud_enabled: false,
             cloud_hosting: None,
+            assistance_account: None,
+            incoming_mode: IncomingMode::Ip,
             cloud_address: String::new(),
             installation: Uuid::new_v4(),
             recent: Vec::new(),
@@ -210,6 +241,22 @@ impl Preferences {
             },
         );
         self.recent.truncate(RECENT_LIMIT);
+    }
+
+    pub fn remove_recent(&mut self, target: &RecentTarget) -> Result<()> {
+        let Some(index) = self
+            .recent
+            .iter()
+            .position(|item| item.target.same_device(target))
+        else {
+            return Ok(());
+        };
+        let item = self.recent.remove(index);
+        if let Err(error) = self.save() {
+            self.recent.insert(index, item);
+            return Err(error);
+        }
+        Ok(())
     }
 }
 

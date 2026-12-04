@@ -69,6 +69,8 @@ pub struct Profile {
     pub port: u16,
     pub mode: CodeMode,
     pub code: Option<ServiceCode>,
+    #[serde(default)]
+    pub cloud_only: bool,
 }
 
 impl Profile {
@@ -270,6 +272,7 @@ fn supervise(status: SERVICE_STATUS_HANDLE) -> Result<()> {
                         let mut snapshot = active.as_ref().map(Worker::snapshot).unwrap_or_default();
                         snapshot.enabled = config.enabled;
                         snapshot.cloud_configured = config.cloud.is_some();
+                        snapshot.supports_id_access = true;
                         snapshot.firewall_error.clone_from(&firewall_error);
                         if snapshot.detail.is_empty() && !snapshot.ready && snapshot.enabled {
                             snapshot.detail.clone_from(&detail);
@@ -296,7 +299,7 @@ fn supervise(status: SERVICE_STATUS_HANDLE) -> Result<()> {
 fn sync_access_firewall(root: &Path, config: &Config) -> Option<String> {
     firewall::sync(
         &root.join("krdesk.exe"),
-        config.enabled.then_some(config.profile.port),
+        (config.enabled && !config.profile.cloud_only).then_some(config.profile.port),
     )
     .err()
     .map(|error| format!("Windows 防火墙 · {error:#}"))
@@ -523,7 +526,7 @@ fn worker(session_id: u32, nonce: Uuid) -> Result<()> {
     let result = runtime.block_on(async {
         let profile = config.profile;
         let gate = Gate::service(profile.mode, profile.code);
-        let mut host = tokio::spawn(session::run_host(profile.port, identity, gate, Scope::Console, cloud_changes, events, receiver));
+        let mut host = tokio::spawn(session::run_host((!profile.cloud_only).then_some(profile.port), identity, gate, Scope::Console, cloud_changes, events, receiver));
         let mut state = Snapshot::default();
         let mut disconnect = None::<watch::Sender<bool>>;
         let mut clock = tokio::time::interval(Duration::from_millis(100));

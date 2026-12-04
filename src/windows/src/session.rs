@@ -13,7 +13,7 @@ use crate::wire::{
 
 pub use host::run_host;
 pub use host::{HostEvent, HostOptions, host};
-pub use viewer::{ViewCommand, ViewEvent, ViewerOptions, ViewerTarget, viewer};
+pub use viewer::{ViewCommand, ViewEvent, ViewStats, ViewerOptions, ViewerTarget, viewer};
 
 const FEATURES: [&str; 4] = [
     "xor8",

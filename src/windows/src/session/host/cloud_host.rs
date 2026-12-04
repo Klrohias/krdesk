@@ -113,9 +113,9 @@ async fn announce(
                 status(events, true, None);
                 let Some((own, stun)) = &bound else { continue };
                 for invite in pending.into_iter().take(16).filter(|invite| invite.addressed_to(*own)) {
-                    if !attempt.is_empty() || gate.lock().map_or(true, |gate| gate.busy()) {
+                    if !api.permits(&invite) || !attempt.is_empty() || gate.lock().map_or(true, |gate| gate.busy()) {
                         if active_invite != Some(invite.id) {
-                            let _ = time::timeout(Duration::from_millis(500), api.answer(invite.id, None)).await;
+                            let _ = time::timeout(Duration::from_millis(500), api.answer(&invite, None)).await;
                         }
                         continue;
                     }

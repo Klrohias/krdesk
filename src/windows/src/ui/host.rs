@@ -1,6 +1,7 @@
 use std::{future::Future, time::Duration};
 
 use super::*;
+use gpui_component::switch::Switch;
 use service::{Command, Profile, Registration, Snapshot};
 
 #[derive(PartialEq, Eq)]
@@ -60,6 +61,11 @@ impl Desk {
     }
 
     pub(super) fn host_options(&self, require_code: bool) -> Result<HostOptions> {
+        let cloud_only = self.preferences.incoming_mode == IncomingMode::Id;
+        ensure!(
+            !require_code || !cloud_only || self.assistance_enabled(),
+            "请登录已授权的云账号，或将连接方式切换为仅 IP"
+        );
         let fixed_code = if self.mode == CodeMode::Temporary {
             String::new()
         } else {
@@ -71,6 +77,7 @@ impl Desk {
         );
         Ok(HostOptions {
             port: self.preferences.host_port,
+            cloud_only,
             mode: self.mode,
             fixed_code,
         })
@@ -100,6 +107,7 @@ impl Desk {
                     firewall_error: None,
                     input_error: host.input_error.clone(),
                     cloud_configured: host.cloud.borrow().is_some(),
+                    supports_id_access: true,
                     cloud_online: host.cloud_online,
                     cloud_error: host.cloud_error.clone(),
                 })
@@ -161,6 +169,8 @@ impl Desk {
             return;
         };
         let authorize = !matches!(self.service, ServiceStatus::Ready(_));
+        let requires_id_support = self.preferences.incoming_mode != IncomingMode::Ip;
+        let cloud = self.host_cloud_credentials();
         self.run_host_operation(
             Some(mode),
             local.is_some(),
@@ -169,6 +179,10 @@ impl Desk {
                 let (profile, state) = tokio::task::spawn_blocking(move || {
                     let profile = service_profile(options);
                     let state = ensure_service(&profile)?;
+                    ensure!(
+                        !requires_id_support || state.supports_id_access,
+                        "请先更新 Windows 服务程序以支持设备 ID 接入"
+                    );
                     Ok::<_, anyhow::Error>((profile, state))
                 })
                 .await??;
@@ -177,6 +191,9 @@ impl Desk {
                     finished.wait_for(|finished| *finished).await?;
                     if !state.enabled {
                         tokio::task::spawn_blocking(move || {
+                            if requires_id_support {
+                                service::request(Command::SetCloud(cloud))?;
+                            }
                             service::request(Command::Enable(profile))
                         })
                         .await??;
@@ -205,6 +222,8 @@ impl Desk {
             self.service_command(Command::Disable, cx);
         } else if let Ok(options) = self.options_or_message(true, cx) {
             let authorize = !matches!(self.service, ServiceStatus::Ready(_));
+            let requires_id_support = self.preferences.incoming_mode != IncomingMode::Ip;
+            let cloud = self.host_cloud_credentials();
             self.run_host_operation(
                 None,
                 false,
@@ -212,7 +231,15 @@ impl Desk {
                 async move {
                     tokio::task::spawn_blocking(move || {
                         let profile = service_profile(options);
-                        if !ensure_service(&profile)?.enabled {
+                        let state = ensure_service(&profile)?;
+                        ensure!(
+                            !requires_id_support || state.supports_id_access,
+                            "请先更新 Windows 服务程序以支持设备 ID 接入"
+                        );
+                        if !state.enabled {
+                            if requires_id_support {
+                                service::request(Command::SetCloud(cloud))?;
+                            }
                             service::request(Command::Enable(profile))?;
                         }
                         Ok(false)
@@ -363,39 +390,220 @@ impl Desk {
         } else {
             "接入关闭"
         };
-        card("允许控制本机", status, state.enabled)
-            .child(self.host_mode_picker(cx))
+        panel()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
-                    .child(note(format!("UDP {}", self.preferences.host_port), MUTED))
+                    .child(card_title("允许远程连接", Symbol::Incoming))
+                    .child(
+                        Switch::new("toggle-host")
+                            .checked(state.enabled)
+                            .disabled(self.service_busy)
+                            .tooltip("允许远程连接")
+                            .on_click(cx.listener(|desk, _, _, cx| desk.toggle_host(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().size(px(7.)).rounded_full().bg(rgb(if state.enabled {
+                        ACCENT
+                    } else {
+                        MUTED
+                    })))
+                    .child(div().text_sm().child(status))
+                    .when(self.preferences.incoming_mode != IncomingMode::Id, |row| {
+                        row.child(note(format!("UDP {}", self.preferences.host_port), MUTED))
+                    })
+                    .when(self.assistance_enabled() && state.cloud_online, |row| {
+                        row.child(note("ID 在线", ACCENT))
+                    })
+                    .child(div().flex_1())
                     .child(
                         Button::new("access-settings")
                             .ghost()
                             .label("接入设置")
                             .on_click(cx.listener(|desk, _, _, cx| {
-                                desk.destination = Destination::Settings;
+                                desk.navigate(Destination::Settings);
                                 desk.settings_tab = SettingsTab::Remote;
                                 cx.notify();
                             })),
                     ),
             )
-            .when(self.mode == CodeMode::Fixed, |section| {
-                section.child(note("使用设置中保存的固定访问码。", MUTED))
-            })
-            .child(
-                Button::new("toggle-host")
-                    .primary()
-                    .label(if state.enabled {
-                        "关闭接入"
-                    } else {
-                        "开启接入"
+            .when(
+                self.preferences.cloud_enabled
+                    || self.preferences.incoming_mode != IncomingMode::Ip,
+                |card| {
+                    let modes_locked = self.host_settings_locked();
+                    let id = self.local_public_id().map(str::to_owned);
+                    card.child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .flex_wrap()
+                            .gap_8()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(label("连接方式"))
+                                    .child(
+                                        div().flex().gap_2().children(
+                                            [
+                                                (IncomingMode::IpAndId, "IP + ID"),
+                                                (IncomingMode::Ip, "仅 IP"),
+                                                (IncomingMode::Id, "仅 ID"),
+                                            ]
+                                            .into_iter()
+                                            .map(
+                                                |(mode, title)| {
+                                                    let button =
+                                                        Button::new(title).label(title).disabled(
+                                                            modes_locked
+                                                                || (mode != IncomingMode::Ip
+                                                                    && !self.can_share_id()),
+                                                        );
+                                                    let button =
+                                                        if self.preferences.incoming_mode == mode {
+                                                            button.primary()
+                                                        } else {
+                                                            button
+                                                        };
+                                                    button.on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.set_incoming_mode(mode, cx)
+                                                        },
+                                                    ))
+                                                },
+                                            ),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(label("设备 ID"))
+                                    .child(if let Some(id) = id {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .font_family("Consolas")
+                                                    .text_lg()
+                                                    .child(id.clone()),
+                                            )
+                                            .child(
+                                                Button::new("copy-local-public-id")
+                                                    .ghost()
+                                                    .label("复制")
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(id.clone()),
+                                                        )
+                                                    }),
+                                            )
+                                    } else {
+                                        note(self.public_id_status(), MUTED)
+                                    }),
+                            ),
+                    )
+                    .when(modes_locked && self.can_share_id(), |card| {
+                        card.child(note("关闭接入后可更改连接方式。", MUTED))
                     })
-                    .disabled(self.service_busy)
-                    .on_click(cx.listener(|desk, _, _, cx| desk.toggle_host(cx))),
+                    .when_some(state.cloud_error.clone(), |card, error| {
+                        card.child(note(error, ALERT))
+                    })
+                },
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_8()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(label("接入模式"))
+                            .child(self.host_mode_picker(cx)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(label("验证方式"))
+                            .child(div().h(px(32.)).flex().items_center().text_sm().child(
+                                match self.mode {
+                                    CodeMode::Temporary => "临时验证码",
+                                    CodeMode::Fixed => "固定验证码",
+                                    CodeMode::Either => "临时 + 固定验证码",
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(label(if self.mode == CodeMode::Fixed {
+                                "固定验证码"
+                            } else {
+                                "临时验证码"
+                            }))
+                            .child(if let Some(code) = state.code {
+                                let copied = code.clone();
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .font_family("Consolas")
+                                            .text_lg()
+                                            .text_color(rgb(ACCENT))
+                                            .child(code),
+                                    )
+                                    .child(
+                                        Button::new("copy-code")
+                                            .ghost()
+                                            .label("复制")
+                                            .tooltip("复制临时验证码")
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copied.clone(),
+                                                ))
+                                            }),
+                                    )
+                            } else {
+                                div()
+                                    .h(px(32.))
+                                    .flex()
+                                    .items_center()
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .child(if self.mode == CodeMode::Fixed {
+                                        if self.fixed_saved {
+                                            "已设置"
+                                        } else {
+                                            "未设置"
+                                        }
+                                    } else {
+                                        "开启接入后生成"
+                                    })
+                            }),
+                    ),
             )
             .when(state.connected, |section| {
                 section.child(
@@ -405,51 +613,51 @@ impl Desk {
                         .on_click(cx.listener(|desk, _, _, cx| desk.disconnect_host(cx))),
                 )
             })
-            .when_some(state.code, |section, code| {
-                let copied = code.clone();
-                section.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .items_center()
-                        .child(label("临时访问码"))
+            .when_some(
+                state
+                    .fingerprint
+                    .filter(|_| self.preferences.incoming_mode != IncomingMode::Id),
+                |section, pin| {
+                    let copied = pin.clone();
+                    section
                         .child(
                             div()
-                                .text_color(rgb(ACCENT))
-                                .font_family("Consolas")
-                                .text_lg()
-                                .child(code),
-                        )
-                        .child(
-                            Button::new("copy-code")
-                                .label("复制")
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copied.clone(),
-                                    ));
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("show-host-fingerprint")
+                                        .ghost()
+                                        .label(if self.show_host_fingerprint {
+                                            "收起本机设备指纹"
+                                        } else {
+                                            "查看本机设备指纹"
+                                        })
+                                        .on_click(cx.listener(|desk, _, _, cx| {
+                                            desk.show_host_fingerprint =
+                                                !desk.show_host_fingerprint;
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(self.show_host_fingerprint, |actions| {
+                                    actions.child(
+                                        Button::new("copy-pin")
+                                            .ghost()
+                                            .label("复制")
+                                            .tooltip("复制设备指纹")
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copied.clone(),
+                                                ))
+                                            }),
+                                    )
                                 }),
-                        ),
-                )
-            })
-            .when_some(state.fingerprint, |section, pin| {
-                let copied = pin.clone();
-                section
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(label("本机设备指纹"))
-                            .child(Button::new("copy-pin").label("复制").on_click(
-                                move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copied.clone(),
-                                    ));
-                                },
-                            )),
-                    )
-                    .child(fingerprint(&pin))
-            })
+                        )
+                        .when(self.show_host_fingerprint, |section| {
+                            section.child(fingerprint(&pin))
+                        })
+                },
+            )
             .when_some(state.network_check, |section, check| {
                 let result = |quic, raw| match (quic, raw) {
                     (true, _) => "可达",
@@ -493,6 +701,7 @@ fn service_profile(options: HostOptions) -> Profile {
     Profile {
         port: options.port,
         mode: options.mode,
+        cloud_only: options.cloud_only,
         code: auth::valid_code(&options.fixed_code)
             .then(|| auth::ServiceCode::new(&options.fixed_code)),
     }

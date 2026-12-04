@@ -52,6 +52,8 @@ pub struct Snapshot {
     #[serde(default)]
     pub cloud_configured: bool,
     #[serde(default)]
+    pub supports_id_access: bool,
+    #[serde(default)]
     pub cloud_online: bool,
     #[serde(default)]
     pub cloud_error: Option<String>,

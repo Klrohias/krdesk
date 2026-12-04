@@ -22,6 +22,28 @@ pub struct Credentials {
     base: String,
     session: Session,
     installation: Uuid,
+    #[serde(default)]
+    access: HostAccess,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostAccess {
+    pub allow_same_account: bool,
+    pub allow_assistance: bool,
+}
+
+impl Default for HostAccess {
+    fn default() -> Self {
+        Self {
+            allow_same_account: true,
+            allow_assistance: false,
+        }
+    }
+}
+
+pub enum Target {
+    Device(Uuid),
+    Assistance(String),
 }
 
 impl Credentials {
@@ -30,7 +52,13 @@ impl Credentials {
             base: base.to_string(),
             session,
             installation,
+            access: HostAccess::default(),
         }
+    }
+
+    pub fn with_host_access(mut self, access: HostAccess) -> Self {
+        self.access = access;
+        self
     }
 
     fn base(&self) -> Result<Url> {
@@ -129,20 +157,26 @@ impl Signaling {
     }
 
     pub async fn presence(&self, online: bool) -> Result<()> {
-        self.empty(
-            if online { Method::PUT } else { Method::DELETE },
-            "presence",
-        )
-        .await
+        if !online {
+            return self.empty(Method::DELETE, "presence").await;
+        }
+        self.api
+            .request(
+                Method::PUT,
+                "p2p/presence",
+                Some(&self.credentials.session),
+                Some(json!(self.credentials.access)),
+            )
+            .await?;
+        Ok(())
     }
 
-    async fn offer(&self, target: Uuid, offer: &Description) -> Result<Invitation> {
-        self.json(
-            Method::POST,
-            "connections",
-            Some(json!({ "target_id": target, "offer": offer })),
-        )
-        .await
+    async fn offer(&self, target: &Target, offer: &Description) -> Result<Invitation> {
+        let body = match target {
+            Target::Device(id) => json!({ "target_id": id, "offer": offer }),
+            Target::Assistance(id) => json!({ "target_public_id": id, "offer": offer }),
+        };
+        self.json(Method::POST, "connections", Some(body)).await
     }
 
     pub async fn pending(&self) -> Result<Vec<Invitation>> {
@@ -150,8 +184,21 @@ impl Signaling {
         struct Pending {
             connections: Vec<Invitation>,
         }
-        let pending: Pending = self.json(Method::GET, "connections", None).await?;
+        let path = if self.credentials.access.allow_assistance {
+            "connections?include_assistance=true"
+        } else {
+            "connections"
+        };
+        let pending: Pending = self.json(Method::GET, path, None).await?;
         Ok(pending.connections)
+    }
+
+    pub fn permits(&self, invite: &Invitation) -> bool {
+        if invite.requires_code {
+            self.credentials.access.allow_assistance
+        } else {
+            self.credentials.access.allow_same_account
+        }
     }
 
     async fn current(&self, id: Uuid) -> Result<Invitation> {
@@ -159,12 +206,12 @@ impl Signaling {
             .await
     }
 
-    pub async fn answer(&self, id: Uuid, answer: Option<&Description>) -> Result<()> {
+    pub async fn answer(&self, invite: &Invitation, answer: Option<&Description>) -> Result<()> {
         let _: Invitation = self
             .json(
                 Method::PUT,
-                &format!("connections/{id}/answer"),
-                Some(json!({ "accept": answer.is_some(), "answer": answer })),
+                &format!("connections/{}/answer", invite.id),
+                Some(json!({ "accept": answer.is_some(), "answer": answer, "requires_code": invite.requires_code })),
             )
             .await?;
         Ok(())
@@ -227,6 +274,8 @@ pub struct Invitation {
     state: String,
     offer: Description,
     answer: Option<Description>,
+    #[serde(default)]
+    requires_code: bool,
 }
 
 impl Invitation {
@@ -261,11 +310,30 @@ impl Drop for CloudPeer {
 pub struct CloudAdmission {
     checks: Checks,
     expires: Instant,
+    requires_code: bool,
 }
 
 impl CloudAdmission {
-    pub fn verify(self, auth: &pb::Authentication) -> bool {
-        Instant::now() < self.expires && auth.code.is_empty() && self.checks.verify(auth)
+    fn verify(&self, auth: &pb::Authentication) -> bool {
+        Instant::now() < self.expires
+            && (self.requires_code || auth.code.is_empty())
+            && self.checks.verify(auth)
+    }
+
+    pub fn admit(
+        self,
+        gate: &mut crate::auth::Gate,
+        auth: &pb::Authentication,
+        source: std::net::IpAddr,
+        available: bool,
+    ) -> pb::Result {
+        if !self.verify(auth) {
+            pb::Result::InvalidCode
+        } else if self.requires_code {
+            gate.admit(&auth.code, source, available, std::time::Instant::now())
+        } else {
+            gate.admit_verified(available)
+        }
     }
 }
 
@@ -284,7 +352,7 @@ pub async fn accept(
             Some(identity.pin),
         );
         let checks = Checks::new(invite.id, &invite.offer.password, &answer.password);
-        api.answer(invite.id, Some(&answer)).await?;
+        api.answer(&invite, Some(&answer)).await?;
         let remote = checks
             .nominate(&socket, &invite.offer.candidates, true, api.allow_loopback)
             .await?;
@@ -302,6 +370,7 @@ pub async fn accept(
             CloudAdmission {
                 checks,
                 expires: deadline,
+                requires_code: invite.requires_code,
             },
         ))
     })
@@ -311,17 +380,28 @@ pub async fn accept(
 
 pub async fn dial(
     credentials: Credentials,
-    target: Uuid,
+    target: Target,
     progress: impl Fn(&str),
 ) -> Result<(Peer, pb::Authentication)> {
     let api = Signaling::new(credentials)?;
     let own = api.bind().await?;
-    ensure!(own != target, "请选择另一台设备");
+    ensure!(
+        !matches!(&target, Target::Device(id) if *id == own),
+        "请选择另一台设备"
+    );
+    let requires_code = matches!(&target, Target::Assistance(_));
+    if let Target::Assistance(id) = &target {
+        ensure!(cloud::valid_public_id(id), "请输入有效的九位设备 ID");
+        ensure!(
+            cloud::supports_assistance(&api.credentials.base()?),
+            "设备 ID 接入需要 HTTPS 云平台"
+        );
+    }
     let stun = api.stun().await?;
     let socket = udp::bind()?;
     let offer = Description::new(udp::gather(&socket, &stun, api.allow_loopback).await?, None);
     progress("等待远程设备应答");
-    let invite = api.offer(target, &offer).await?;
+    let invite = api.offer(&target, &offer).await?;
     let mut cleanup = CancelOnDrop {
         api: Some(api),
         id: invite.id,
@@ -329,7 +409,10 @@ pub async fn dial(
     let api = cleanup.api.as_ref().expect("invitation signaling");
     let deadline = Instant::now() + invite.remaining()?;
     ensure!(
-        invite.source_id == own && invite.target_id == target,
+        invite.source_id == own
+            && invite.target_id != own
+            && invite.requires_code == requires_code
+            && !matches!(&target, Target::Device(id) if *id != invite.target_id),
         "云平台返回了不匹配的邀请"
     );
     let answer = time::timeout_at(deadline, async {
@@ -338,7 +421,8 @@ pub async fn dial(
             ensure!(
                 received.id == invite.id
                     && received.source_id == own
-                    && received.target_id == target,
+                    && received.target_id == invite.target_id
+                    && received.requires_code == requires_code,
                 "云平台返回了不匹配的邀请"
             );
             match received.state.as_str() {
@@ -392,6 +476,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a local cloud demo at KRDESK_TEST_CLOUD"]
     async fn windows_cloud_round_trip() -> Result<()> {
+        exercise_cloud(false).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a local cloud demo at KRDESK_TEST_CLOUD"]
+    async fn windows_assistance_round_trip() -> Result<()> {
+        exercise_cloud(true).await
+    }
+
+    async fn exercise_cloud(assistance: bool) -> Result<()> {
         let base = cloud::endpoint(&std::env::var("KRDESK_TEST_CLOUD")?)?
             .filter(|base| base.host_str() == Some("127.0.0.1"))
             .context("use a local test cloud")?;
@@ -400,8 +494,7 @@ mod tests {
         let login = json!({ "username": user, "password": "local-only-test-password" });
         api.request(Method::POST, "accounts", None, Some(login.clone()))
             .await?;
-        let register = |platform| {
-            let login = login.clone();
+        let register = |platform, login: Value| {
             let base = base.clone();
             let api = &api;
             async move {
@@ -419,17 +512,40 @@ mod tests {
                 Ok::<_, anyhow::Error>(Credentials::new(base, session, installation))
             }
         };
-        let host_auth = register("windows").await?;
-        let viewer_auth = register("android").await?;
+        let host_auth = register("windows", login.clone()).await?;
+        let viewer_login = if assistance {
+            let other = json!({ "username": format!("{user}-other"), "password": "local-only-test-password" });
+            api.request(Method::POST, "accounts", None, Some(other.clone()))
+                .await?;
+            other
+        } else {
+            login
+        };
+        let viewer_auth = register("android", viewer_login).await?;
+        let host_auth = host_auth.with_host_access(HostAccess {
+            allow_same_account: !assistance,
+            allow_assistance: assistance,
+        });
         let host = Signaling::new(host_auth)?;
         let host_id = host.bind().await?;
         host.presence(true).await?;
-        assert!(
-            api.devices(&viewer_auth.session)
-                .await?
-                .iter()
-                .any(|device| device.id == host_id && device.p2p_available)
-        );
+        let host_device = api
+            .devices(&host.credentials.session)
+            .await?
+            .into_iter()
+            .find(|device| device.id == host_id)
+            .unwrap();
+        assert_eq!(host_device.online(), Some(true));
+        assert_eq!(host_device.available(), !assistance);
+        let target = if assistance {
+            Target::Assistance(
+                host_device
+                    .public_id
+                    .context("demo did not allocate a device ID")?,
+            )
+        } else {
+            Target::Device(host_id)
+        };
         let stun = host.stun().await?;
         assert!(
             !stun.is_empty(),
@@ -448,14 +564,30 @@ mod tests {
                 time::sleep(Duration::from_millis(50)).await;
             }
         };
-        let ((peer, admission), (viewer, auth)) = time::timeout(Duration::from_secs(15), async {
-            tokio::try_join!(incoming, dial(viewer_auth, host_id, |_| {}))
-        })
-        .await??;
+        let ((peer, admission), (viewer, mut auth)) =
+            time::timeout(Duration::from_secs(15), async {
+                tokio::try_join!(incoming, dial(viewer_auth, target, |_| {}))
+            })
+            .await??;
         let invitation = Uuid::parse_str(&auth.cloud_session)?;
         assert_eq!(host.current(invitation).await?.state, "consumed");
         assert!(host.consume(invitation).await.is_err());
         assert!(admission.verify(&auth));
+        let mut gate = crate::auth::Gate::new(crate::auth::CodeMode::Temporary, "");
+        if assistance {
+            auth.code = gate.temporary().unwrap().to_owned();
+        }
+        let old_code = gate.temporary().unwrap().to_owned();
+        assert_eq!(
+            admission.admit(
+                &mut gate,
+                &auth,
+                peer.connection.remote_address().ip(),
+                true
+            ),
+            pb::Result::Accepted
+        );
+        assert_ne!(gate.temporary(), Some(old_code.as_str()));
         viewer
             .connection
             .send_datagram(bytes::Bytes::from_static(b"connected"))?;
@@ -470,7 +602,7 @@ mod tests {
             api.devices(&host.credentials.session)
                 .await?
                 .iter()
-                .all(|device| !device.p2p_available)
+                .all(|device| !device.available())
         );
         Ok(())
     }

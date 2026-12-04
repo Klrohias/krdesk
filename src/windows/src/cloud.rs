@@ -1,4 +1,9 @@
-use std::{fmt, time::Duration};
+use std::{
+    fmt, fs,
+    io::{ErrorKind, Read, Write},
+    path::PathBuf,
+    time::Duration,
+};
 
 use anyhow::{Result, ensure};
 use reqwest::{Method, StatusCode, Url, redirect};
@@ -90,14 +95,49 @@ impl Session {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Device {
     pub id: Uuid,
     pub installation_id: Uuid,
     pub name: String,
     pub platform: String,
     #[serde(default)]
-    pub p2p_available: bool,
+    pub public_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p2p_online: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p2p_available: Option<bool>,
+}
+
+impl Device {
+    pub fn shareable_id(&self) -> Option<&str> {
+        self.public_id.as_deref().filter(|id| valid_public_id(id))
+    }
+
+    pub fn online(&self) -> Option<bool> {
+        self.p2p_online.or(self.p2p_available)
+    }
+    pub fn supports_hosting(&self) -> bool {
+        matches!(self.platform.as_str(), "macos" | "windows")
+    }
+
+    pub fn available(&self) -> bool {
+        self.supports_hosting() && self.p2p_available == Some(true)
+    }
+}
+
+pub fn valid_public_id(value: &str) -> bool {
+    value.len() == 9 && !value.starts_with('0') && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+pub fn supports_assistance(base: &Url) -> bool {
+    base.scheme() == "https"
+        || match base.host() {
+            Some(url::Host::Domain("localhost")) => true,
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            _ => false,
+        }
 }
 
 #[derive(Deserialize)]
@@ -238,6 +278,17 @@ impl Api {
         .await
     }
 
+    pub async fn delete(&self, session: &Session, id: Uuid) -> Result<()> {
+        self.request(
+            Method::DELETE,
+            &format!("devices/{id}"),
+            Some(session),
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn logout(&self, session: &Session, installation: Uuid) -> Result<()> {
         self.request(
             Method::DELETE,
@@ -344,6 +395,59 @@ pub fn clear_session(base: &Url) -> Result<()> {
     preferences::clear_secret(&session_key(base))
 }
 
+fn device_cache_path(base: &Url, session: &Session) -> Result<PathBuf> {
+    let key = Sha256::digest(format!("{}\n{}", base.as_str(), session.account.username));
+    Ok(crate::transport::Store::local()?
+        .directory()
+        .join("cloud-devices")
+        .join(format!("{key:x}.json")))
+}
+
+pub fn cached_devices(base: &Url, session: &Session) -> Result<Option<Vec<Device>>> {
+    read_device_cache(&device_cache_path(base, session)?)
+}
+
+fn read_device_cache(path: &std::path::Path) -> Result<Option<Vec<Device>>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut data = Vec::new();
+    file.take(MAX_REPLY as u64 + 1).read_to_end(&mut data)?;
+    ensure!(data.len() <= MAX_REPLY, "本地设备列表缓存过大");
+    let mut devices: Vec<Device> = serde_json::from_slice(&data)?;
+    for device in &mut devices {
+        device.p2p_available = None;
+        device.p2p_online = None;
+    }
+    Ok(Some(devices))
+}
+
+pub fn cache_devices(base: &Url, session: &Session, devices: &[Device]) -> Result<()> {
+    write_device_cache(&device_cache_path(base, session)?, devices)
+}
+
+fn write_device_cache(path: &std::path::Path, devices: &[Device]) -> Result<()> {
+    let mut registrations = devices.to_vec();
+    for device in &mut registrations {
+        device.p2p_available = None;
+        device.p2p_online = None;
+    }
+    let data = serde_json::to_vec(&registrations)?;
+    ensure!(data.len() <= MAX_REPLY, "本地设备列表缓存过大");
+    if read_device_cache(path).is_ok_and(|previous| previous.as_deref() == Some(&registrations)) {
+        return Ok(());
+    }
+    let directory = path.parent().expect("device cache directory");
+    fs::create_dir_all(directory)?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(&data)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,6 +514,7 @@ mod tests {
                     .name,
                 "Office Windows"
             );
+            api.delete(&session, device_id).await.unwrap();
             api.logout(&session, installation).await.unwrap();
             assert!(
                 api.devices(&session)
@@ -447,6 +552,12 @@ mod tests {
                     format!("devices/{device_id}/name"),
                     "200 OK",
                     Some(device("Office Windows")),
+                ),
+                (
+                    "DELETE",
+                    format!("devices/{device_id}"),
+                    "204 No Content",
+                    None,
                 ),
                 (
                     "DELETE",
@@ -522,5 +633,30 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn cached_registration_does_not_restore_online_presence() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("devices.json");
+        assert!(read_device_cache(&path)?.is_none());
+        let device = Device {
+            id: Uuid::new_v4(),
+            installation_id: Uuid::new_v4(),
+            name: "Desk".into(),
+            platform: "windows".into(),
+            p2p_available: Some(true),
+            p2p_online: Some(true),
+            public_id: Some("123456789".into()),
+        };
+        write_device_cache(&path, std::slice::from_ref(&device))?;
+        assert!(!String::from_utf8(fs::read(&path)?)?.contains("p2p_available"));
+        let cached = read_device_cache(&path)?.unwrap();
+        assert_eq!(cached[0].id, device.id);
+        assert_eq!(cached[0].p2p_available, None);
+        assert!(!cached[0].available());
+        write_device_cache(&path, &[])?;
+        assert!(read_device_cache(&path)?.unwrap().is_empty());
+        Ok(())
     }
 }
