@@ -33,12 +33,12 @@ struct KRDeskApp: App {
         .windowResizability(.contentMinSize)
 
         MenuBarExtra("krdesk", systemImage: "display") {
-            HostMenu(host: delegate.host, connections: delegate.cloudConnections, showInDock: delegate.showInDock)
+            HostMenu(host: delegate.host, connections: delegate.connections, showInDock: delegate.showInDock)
         }
     }
 
     private var main: some View {
-        MainView(host: delegate.host, client: delegate.client, cloud: delegate.cloud, cloudConnections: delegate.cloudConnections)
+        MainWindowView(host: delegate.host, client: delegate.client, cloud: delegate.cloud, connections: delegate.connections)
             .background {
                 WindowAttachment(didAttach: delegate.attachMainWindow)
                     .allowsHitTesting(false)

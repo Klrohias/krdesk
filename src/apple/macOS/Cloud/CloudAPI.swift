@@ -52,7 +52,7 @@ struct CloudAPI {
             case "unauthorized": "登录已失效，请重新登录。"
             case "rate_limited": "操作过于频繁，请稍后重试。"
             case "invalid_device_name": "设备名称须包含 1 至 80 个字符。"
-            case "host_unavailable": "设备当前无法通过云平台接入，请检查设备 ID 和对方的接入设置。"
+            case "host_unavailable": "设备当前无法通过云平台连接，请检查设备 ID 和对方的远程设置。"
             case "invalid_target": "不能连接本机。"
             case "p2p_busy": "已有连接尝试正在进行，请稍后重试。"
             default: "云平台请求失败（HTTP \(status)）。"

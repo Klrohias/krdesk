@@ -3,7 +3,7 @@ import SwiftUI
 struct CloudDeviceDetailView: View {
     let device: CloudDevice
     let cloud: CloudModel
-    let connections: CloudConnections
+    let connections: RemoteConnections
     let client: ClientController
     @Environment(\.openWindow) private var openWindow
     @State private var showingRename = false

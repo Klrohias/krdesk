@@ -5,7 +5,7 @@ struct SettingsView: View {
     @Bindable var host: HostController
     let client: ClientController
     let cloud: CloudModel
-    let cloudConnections: CloudConnections
+    let connections: RemoteConnections
     @State private var advanced = false
 
     var body: some View {
@@ -19,7 +19,7 @@ struct SettingsView: View {
             .frame(maxWidth: 300)
 
             if advanced {
-                CloudSettingsView(cloud: cloud, connections: cloudConnections)
+                CloudSettingsView(cloud: cloud)
             } else {
                 remoteSettings
             }
@@ -63,7 +63,13 @@ struct SettingsView: View {
     }
 
     private var hostSettings: some View {
-        DeskCard(title: "本机接入", icon: "network") {
+        DeskCard(title: "本机", icon: "network") {
+            Toggle("允许同帐号设备连接", isOn: Binding(get: { connections.sameAccountEnabled }, set: connections.setSameAccountAccess))
+                .toggleStyle(.checkbox)
+                .disabled(!cloud.available)
+            Text("登录同一帐号的其他设备可从「我的设备」免验证码连接本机。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             LabeledContent("UDP 端口") {
                 TextField("UDP 端口", text: $host.portText)
                     .labelsHidden()

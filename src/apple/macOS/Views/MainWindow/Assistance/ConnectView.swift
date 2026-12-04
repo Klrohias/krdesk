@@ -3,7 +3,7 @@ import SwiftUI
 struct ConnectView: View {
     @Bindable var client: ClientController
     let cloud: CloudModel
-    let connections: CloudConnections
+    let connections: RemoteConnections
     @Binding var focusAddress: Bool
     @State private var inputError: String?
     @FocusState private var addressFocused: Bool

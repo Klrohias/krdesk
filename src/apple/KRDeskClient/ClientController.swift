@@ -81,7 +81,12 @@ final class ClientController {
     private(set) var stats = ""
     private(set) var status = "可以连接"
     private(set) var error = ""
-    private(set) var viewerTermination: ViewerTermination?
+    private(set) var viewerTermination: ViewerTermination? {
+        didSet {
+            if viewerTermination != oldValue { viewerTerminationDidChange?() }
+        }
+    }
+    @ObservationIgnored var viewerTerminationDidChange: (() -> Void)?
     private(set) var deviceConfirmation: DeviceConfirmation?
     private(set) var accessCodePrompt: AccessCodePrompt?
     private(set) var recentDevices: [RecentDevice] = ClientController.loadRecentDevices()

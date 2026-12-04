@@ -4,7 +4,6 @@ import SwiftUI
 struct ViewerView: View {
     let client: ClientController
     let window: ViewerWindowController
-    @Environment(\.dismissWindow) private var dismissWindow
     @State private var showingFloatingMenu = false
     @State private var showingStreamSettings = false
     @State private var showingConnectionInfo = false
@@ -13,7 +12,7 @@ struct ViewerView: View {
         ZStack {
             Color.black
             ViewerCanvas(client: client, configuration: client.configuration)
-            if client.configuration == nil {
+            if client.canShowViewer, client.configuration == nil {
                 VStack(spacing: 10) {
                     if (client.connecting && client.accessCodePrompt == nil) || client.active != nil {
                         ProgressView().controlSize(.small).tint(.white)
@@ -55,7 +54,6 @@ struct ViewerView: View {
                 showingFloatingMenu = false
                 showingStreamSettings = false
             }
-            window.updateSessionEnd()
         }
         .sheet(isPresented: $showingStreamSettings) {
             VStack(alignment: .leading, spacing: 16) {
@@ -103,7 +101,6 @@ struct ViewerView: View {
         Button("断开连接", systemImage: "xmark.circle", role: .destructive) {
             showingFloatingMenu = false
             client.disconnect()
-            dismissWindow(id: AppWindow.viewer)
         }
         .disabled(client.active == nil && !client.connecting)
     }

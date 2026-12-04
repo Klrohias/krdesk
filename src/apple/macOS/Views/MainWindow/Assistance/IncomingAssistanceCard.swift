@@ -2,65 +2,31 @@ import AppKit
 import KRDeskCore
 import SwiftUI
 
-struct AssistanceView: View {
-    static let connectionFormID = "direct-connection-form"
-
-    let host: HostController
-    let client: ClientController
-    let cloud: CloudModel
-    let connections: CloudConnections
-    let openSettings: () -> Void
-    let revealConnectionForm: () -> Void
-    @State private var focusAddress = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            Text("允许他人连接这台 Mac，或发起到另一台设备的远程连接。")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-
-            IncomingCard(host: host, cloud: cloud, connections: connections, openSettings: openSettings)
-
-            ConnectView(client: client, cloud: cloud, connections: connections, focusAddress: $focusAddress)
-                .id(Self.connectionFormID)
-
-            RecentDevicesView(client: client) { target in
-                guard !connections.connecting, client.prepareConnection(to: target) else { return }
-                revealConnectionForm()
-                focusAddress = true
-            }
-        }
-    }
-}
-
-private struct IncomingCard: View {
+struct IncomingAssistanceCard: View {
     let host: HostController
     let cloud: CloudModel
-    let connections: CloudConnections
+    let connections: RemoteConnections
     let openSettings: () -> Void
     @State private var copiedValue: String?
     @State private var showsFingerprint = false
     @State private var fixedCodeAction: FixedCodeAction?
 
     private enum FixedCodeAction {
-        case edit, startIP, changeAccess(CloudConnections.AccessMode), changeVerification(CodeGate.Mode)
+        case edit, enableAssistance, changeVerification(CodeGate.Mode)
     }
 
-    private var credentialsEnabled: Bool { connections.directEnabled || connections.idEnabled }
-
     var body: some View {
-        DeskCard(title: "允许远程连接", icon: "laptopcomputer.and.arrow.down") {
-            Toggle("允许 IP 直连", isOn: Binding(get: { connections.directEnabled }, set: setDirectAccess))
+        DeskCard(title: "允许远程协助", icon: "laptopcomputer.and.arrow.down") {
+            Toggle("允许远程协助", isOn: Binding(get: { connections.assistanceEnabled }, set: setAssistance))
                 .labelsHidden()
                 .toggleStyle(.switch)
-                .help("允许 IP 直连")
         } content: {
             accessSettings
 
-            if !host.error.isEmpty {
+            if connections.assistanceEnabled, !host.error.isEmpty {
                 Text(host.error).font(.callout).foregroundStyle(.red).textSelection(.enabled)
             }
-            if let error = connections.hostError {
+            if connections.assistanceEnabled, let error = connections.hostError {
                 Text(error).font(.callout).foregroundStyle(.red).textSelection(.enabled)
             }
 
@@ -83,10 +49,10 @@ private struct IncomingCard: View {
                 let action = fixedCodeAction
                 fixedCodeAction = nil
                 switch action {
-                case .startIP: connections.setDirectAccess(true)
-                case .changeAccess(let mode): connections.setAccessMode(mode)
+                case .enableAssistance: connections.setAssistanceEnabled(true)
                 case .changeVerification(let mode): host.setMode(mode)
-                case .edit, nil: break
+                case .edit: connections.refreshAssistance()
+                case nil: break
                 }
             }
         }
@@ -96,7 +62,7 @@ private struct IncomingCard: View {
         VStack(alignment: .leading, spacing: 14) {
             hostStatus
 
-            if cloud.session != nil {
+            if connections.cloudSignedIn {
                 Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 12) {
                     GridRow {
                         connectionMenu
@@ -108,7 +74,7 @@ private struct IncomingCard: View {
                     }
                 }
                 if cloud.signaling == nil {
-                    Text("通过 ID 接入需要 HTTPS 云平台或本机回环测试服务。")
+                    Text("通过 ID 连接需要 HTTPS 云平台或本机回环测试服务。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             } else {
@@ -138,7 +104,7 @@ private struct IncomingCard: View {
     private var hostStatus: some View {
         HStack(spacing: 7) {
             Circle()
-                .fill(host.listening || host.connected || connections.idOnline || connections.sameAccountOnline ? DeskStyle.accent : Color.secondary)
+                .fill(host.listening || host.connected || connections.idOnline ? DeskStyle.accent : Color.secondary)
                 .frame(width: 7, height: 7)
                 .accessibilityHidden(true)
             Text(incomingStatus)
@@ -148,9 +114,11 @@ private struct IncomingCard: View {
 
     private var incomingStatus: String {
         if host.connected { return host.status }
+        if !connections.assistanceEnabled { return "远程协助已关闭" }
+        if !host.canControlDesktop { return "等待 macOS 授权" }
+        if host.needsFixedCode { return "请先设置固定验证码" }
         if connections.idOnline { return host.listening ? "\(host.status) · ID 在线" : "等待连接 · ID 在线" }
-        if connections.sameAccountOnline, !host.listening { return "等待同账号设备连接" }
-        if connections.idEnabled, !connections.directEnabled, host.canControlDesktop { return "正在准备 ID 接入…" }
+        if !host.listening, connections.assistanceMode != .ip { return "正在准备 ID 远程协助…" }
         return host.status
     }
 
@@ -158,18 +126,18 @@ private struct IncomingCard: View {
         HStack(spacing: 8) {
             Text("连接方式").accessibilityHidden(true)
             Menu {
-                ForEach(CloudConnections.AccessMode.allCases, id: \.self) { mode in
-                    Button { selectAccess(mode) } label: {
-                        if mode == connections.accessMode { Label(mode.title, systemImage: "checkmark") }
+                ForEach(RemoteAccessSettings.Mode.allCases, id: \.self) { mode in
+                    Button { connections.setAssistanceMode(mode) } label: {
+                        if mode == connections.assistanceMode { Label(mode.title, systemImage: "checkmark") }
                         else { Text(mode.title) }
                     }
                     .disabled(mode != .ip && !connections.canUseDeviceID)
                 }
             } label: {
-                Text(connections.accessMode.title)
+                Text(connections.assistanceMode.title)
             }
             .accessibilityLabel("连接方式")
-            .accessibilityValue(Text(connections.accessMode.title))
+            .accessibilityValue(Text(connections.assistanceMode.title))
         }
     }
 
@@ -182,6 +150,8 @@ private struct IncomingCard: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
         }
+        .disabled(!connections.assistanceEnabled)
+        .opacity(connections.assistanceEnabled ? 1 : 0.48)
     }
 
     private var verificationMenu: some View {
@@ -207,8 +177,8 @@ private struct IncomingCard: View {
             .accessibilityLabel("验证方式")
             .accessibilityValue(Text(modeTitle(host.mode)))
         }
-        .disabled(!credentialsEnabled)
-        .opacity(credentialsEnabled ? 1 : 0.48)
+        .disabled(!connections.assistanceEnabled)
+        .opacity(connections.assistanceEnabled ? 1 : 0.48)
     }
 
     private var accessCode: some View {
@@ -221,8 +191,8 @@ private struct IncomingCard: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .disabled(!credentialsEnabled)
-        .opacity(credentialsEnabled ? 1 : 0.48)
+        .disabled(!connections.assistanceEnabled)
+        .opacity(connections.assistanceEnabled ? 1 : 0.48)
     }
 
     private func credentialColumn<Content: View>(_ title: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
@@ -253,19 +223,11 @@ private struct IncomingCard: View {
         }
     }
 
-    private func setDirectAccess(_ enabled: Bool) {
-        if enabled, host.mode.usesFixed, !host.fixedConfigured {
-            fixedCodeAction = .startIP
+    private func setAssistance(_ enabled: Bool) {
+        if enabled, host.needsFixedCode {
+            fixedCodeAction = .enableAssistance
         } else {
-            connections.setDirectAccess(enabled)
-        }
-    }
-
-    private func selectAccess(_ mode: CloudConnections.AccessMode) {
-        if host.mode.usesFixed, !host.fixedConfigured {
-            fixedCodeAction = .changeAccess(mode)
-        } else {
-            connections.setAccessMode(mode)
+            connections.setAssistanceEnabled(enabled)
         }
     }
 

@@ -17,7 +17,7 @@ final class HostController {
     private(set) var inputPermission = false
     private(set) var loginStatus = ""
     private(set) var loginEnabled = false
-    private(set) var status = "接入未开启"
+    private(set) var status = "远程协助已关闭"
     private(set) var error = ""
 
     @ObservationIgnored private var listener: (any IncomingConnections)?
@@ -35,6 +35,7 @@ final class HostController {
     @ObservationIgnored private lazy var hevc = VideoEncoder.offersHEVC
 
     var canControlDesktop: Bool { screenPermission && inputPermission }
+    var needsFixedCode: Bool { mode.usesFixed && !fixedConfigured }
 
     func launch() {
         gate.mode = mode
@@ -57,7 +58,7 @@ final class HostController {
             error = "请输入 1024 至 65535 之间的 UDP 端口。"
             return
         }
-        guard !mode.usesFixed || fixed != nil else {
+        guard !needsFixedCode else {
             error = "请先在远程协助中设置固定验证码。"
             return
         }
@@ -78,7 +79,7 @@ final class HostController {
                     self.changed(state, port: port)
                 }
             })
-            status = "正在开启接入…"
+            status = "正在启动 IP 远程协助…"
             listening = true
             permissionTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
                 DispatchQueue.main.async { self?.checkPresence() }
@@ -156,7 +157,7 @@ final class HostController {
     }
 
     private func updateInactiveStatus() {
-        let next = canControlDesktop ? "接入未开启" : "等待 macOS 授权"
+        let next = canControlDesktop ? "IP 远程协助未就绪" : "等待 macOS 授权"
         if status != next { status = next }
     }
 

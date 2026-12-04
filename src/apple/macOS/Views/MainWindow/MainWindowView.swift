@@ -1,10 +1,10 @@
 import SwiftUI
 
-struct MainView: View {
+struct MainWindowView: View {
     let host: HostController
     let client: ClientController
     let cloud: CloudModel
-    let cloudConnections: CloudConnections
+    let connections: RemoteConnections
     @State private var destination: Destination? = .assistance
     @State private var devicesExpanded = true
     @State private var showingAccount = false
@@ -38,11 +38,11 @@ struct MainView: View {
                 ScrollView {
                     Group {
                         if let device = selectedDevice {
-                            CloudDeviceDetailView(device: device, cloud: cloud, connections: cloudConnections, client: client)
+                            CloudDeviceDetailView(device: device, cloud: cloud, connections: connections, client: client)
                         } else if destination == .settings {
-                            SettingsView(host: host, client: client, cloud: cloud, cloudConnections: cloudConnections)
+                            SettingsView(host: host, client: client, cloud: cloud, connections: connections)
                         } else {
-                            AssistanceView(host: host, client: client, cloud: cloud, connections: cloudConnections,
+                            AssistanceView(host: host, client: client, cloud: cloud, connections: connections,
                                            openSettings: { destination = .settings }) {
                                 scroll.scrollTo(AssistanceView.connectionFormID, anchor: .top)
                             }
@@ -166,88 +166,14 @@ struct MainView: View {
     }
 }
 
-enum DeskStyle {
-    static let pageInset: CGFloat = 32
-
-    static let accent = Color("AccentColor")
-}
-
-struct DeskCard<Content: View, Accessory: View>: View {
-    let title: LocalizedStringKey
-    let icon: String
-    let accessory: Accessory
-    let content: Content
-
-    init(title: LocalizedStringKey, icon: String, @ViewBuilder accessory: () -> Accessory,
-         @ViewBuilder content: () -> Content) {
-        self.title = title
-        self.icon = icon
-        self.accessory = accessory()
-        self.content = content()
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 17) {
-            HStack(spacing: 10) {
-                Image(systemName: icon)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(DeskStyle.accent)
-                    .frame(width: 34, height: 34)
-                    .background(DeskStyle.accent.opacity(0.11), in: .rect(cornerRadius: 9))
-                    .accessibilityHidden(true)
-                Text(title).font(.system(size: 17, weight: .semibold)).accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 8)
-                accessory
-            }
-            content
-        }
-        .padding(20)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor), in: .rect(cornerRadius: 17))
-        .overlay {
-            RoundedRectangle(cornerRadius: 17).strokeBorder(.quaternary, lineWidth: 1)
-        }
-    }
-}
-
-extension DeskCard where Accessory == EmptyView {
-    init(title: LocalizedStringKey, icon: String, @ViewBuilder content: () -> Content) {
-        self.init(title: title, icon: icon, accessory: { EmptyView() }, content: content)
-    }
-}
-
-struct DetailTitleToolbar<Actions: View>: ToolbarContent {
-    let title: String
-    var online = false
-    @ViewBuilder let actions: Actions
-
-    var body: some ToolbarContent {
-        let item = ToolbarItem(placement: .navigation) {
-            HStack(spacing: 6) {
-                if online {
-                    Text("在线")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(DeskStyle.accent)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(DeskStyle.accent.opacity(0.13), in: .capsule)
-                }
-                Text(title)
-                    .font(.headline)
-                    .lineLimit(1)
-                    .frame(maxWidth: 280, alignment: .leading)
-                    .help(title)
-                    .accessibilityAddTraits(.isHeader)
-                actions
-            }
-            .fixedSize(horizontal: true, vertical: false)
-            // The navigation toolbar slot already provides a small leading inset.
-            .padding(.leading, DeskStyle.pageInset - 4)
-        }
-        if #available(macOS 26.0, *) {
-            item.sharedBackgroundVisibility(.hidden)
-        } else {
-            item
+private extension CloudDevice {
+    var icon: String {
+        switch platform {
+        case "macos": "laptopcomputer"
+        case "android", "ios": "smartphone"
+        case "ipados": "ipad"
+        case "web": "globe"
+        default: "display"
         }
     }
 }

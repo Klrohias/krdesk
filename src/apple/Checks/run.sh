@@ -33,15 +33,17 @@ core="$products/libKRDeskCore.a"
 
 compile_probe() {
     xcrun swiftc -swift-version 6 -target "$target" -module-cache-path "$cache" -I "$modules" \
-        "$client"/Transport/*.swift "$app/Host/Identity.swift" "$app/Host/QUICListener.swift" "$@" "$core" -o "$output/probe"
+        "$client"/Transport/*.swift "$app/Security/Identity.swift" "$app/Connections/QUICListener.swift" \
+        "$@" "$core" -o "$output/probe"
 }
 
 if [ "$check" = p2p ]; then
-    compile_probe "$app/Cloud/P2PNetwork.swift" "$app/Cloud/P2PBridge.swift" "$project_dir/Checks/P2PProbe.swift"
+    compile_probe "$app/Connections/P2P/P2PNetwork.swift" "$app/Connections/P2P/P2PBridge.swift" "$project_dir/Checks/P2PProbe.swift"
 elif [ "$check" = media ]; then
     "$project_dir/Scripts/prepare-opus.sh"
     compile_probe -I "$project_dir/Configuration/COpus" -Xcc "-I$project_dir/.build/opus/include" \
-        "$app"/Media/*.swift "$client"/Media/*.swift "$project_dir/Checks/MediaProbe.swift" \
+        "$app/Host/Media/AudioEncoder.swift" "$app/Host/Media/VideoEncoder.swift" \
+        "$client"/Media/*.swift "$project_dir/Checks/MediaProbe.swift" \
         "$project_dir/.build/opus/lib/libopus.a"
 else
     compile_probe "$project_dir/Checks/TransportProbe.swift"

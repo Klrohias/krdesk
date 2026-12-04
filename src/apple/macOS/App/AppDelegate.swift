@@ -1,13 +1,12 @@
 import AppKit
 import Carbon
-import SwiftUI
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let host = HostController()
     let client = ClientController()
     let cloud = CloudModel()
-    lazy var cloudConnections = CloudConnections(cloud: cloud, host: host, client: client)
+    lazy var connections = RemoteConnections(cloud: cloud, host: host, client: client)
     lazy var viewerWindow = ViewerWindowController(client: client)
 
     private weak var mainWindow: NSWindow?
@@ -35,14 +34,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hideInitialWindow = hideInitialWindow || launchedAsLoginItem
         host.launch()
         cloud.restore()
-        cloudConnections.start()
+        connections.start()
         finishedLaunching = true
         scheduleInitialWindowClose()
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
         host.refreshPermissions()
-        if finishedLaunching { cloudConnections.restoreDirectAccess() }
+        if finishedLaunching { connections.refreshAssistance() }
         host.refreshLogin()
         cloud.refresh()
     }
@@ -70,12 +69,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        cloudConnections.shutdown()
+        connections.shutdown()
         client.disconnect()
         host.stop()
     }
 
     func attachMainWindow(_ window: NSWindow) {
+        if #available(macOS 15.0, *), mainWindow !== window {
+            let center = NotificationCenter.default
+            if let mainWindow {
+                center.removeObserver(self, name: NSWindow.didUpdateNotification, object: mainWindow)
+            }
+            // SwiftUI may install its toolbar after the window is attached.
+            center.addObserver(self, selector: #selector(mainWindowDidUpdate), name: NSWindow.didUpdateNotification, object: window)
+            lockToolbarDisplayMode(on: window)
+        }
         mainWindow = window
         if #unavailable(macOS 15.0) {
             var behavior = window.collectionBehavior
@@ -85,6 +93,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if !hideInitialWindow { showInDock() }
         scheduleInitialWindowClose()
+    }
+
+    @available(macOS 15.0, *)
+    @objc private func mainWindowDidUpdate(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === mainWindow else { return }
+        lockToolbarDisplayMode(on: window)
+    }
+
+    @available(macOS 15.0, *)
+    private func lockToolbarDisplayMode(on window: NSWindow) {
+        if let toolbar = window.toolbar, toolbar.allowsDisplayModeCustomization {
+            toolbar.allowsDisplayModeCustomization = false
+        }
     }
 
     func attachViewerWindow(_ window: NSWindow) {
@@ -118,30 +139,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard finishedLaunching, hideInitialWindow, let mainWindow else { return }
         hideInitialWindow = false
         DispatchQueue.main.async { [weak mainWindow] in mainWindow?.close() }
-    }
-}
-
-struct WindowAttachment: NSViewRepresentable {
-    let didAttach: (NSWindow) -> Void
-
-    func makeNSView(context: Context) -> ObserverView { ObserverView(didAttach: didAttach) }
-
-    func updateNSView(_ view: ObserverView, context: Context) {}
-
-    final class ObserverView: NSView {
-        let didAttach: (NSWindow) -> Void
-
-        init(didAttach: @escaping (NSWindow) -> Void) {
-            self.didAttach = didAttach
-            super.init(frame: .zero)
-        }
-
-        @available(*, unavailable)
-        required init?(coder: NSCoder) { fatalError("Use init(didAttach:)") }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            if let window { didAttach(window) }
-        }
     }
 }

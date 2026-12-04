@@ -14,7 +14,7 @@ The Windows sidebar offers **远程协助**, **设备列表**, and **设置**. C
 
 1. Open `src/apple/KRDesk.xcodeproj` in Xcode 16 or later and run the **krdesk** scheme to develop locally. Run `src/apple/Scripts/build-release.sh` to build the universal ZIP. Builds need Xcode and CMake. The first build downloads the checksum-pinned Opus source archive.
 2. Extract `dist/krdesk-macos.zip` and place `krdesk.app` in Applications. If a different KRDesk is already there, use `~/Applications` to keep both copies. The app is ad-hoc signed. If macOS requires confirmation on first launch, use **System Settings → Privacy & Security → Open Anyway**. [Apple's instructions](https://support.apple.com/en-us/102445)
-3. On the host, open **设置** and grant screen recording and accessibility permissions. If macOS requests an app restart, quit and open krdesk again. Turn on IP access in **远程协助** to start listening. **登录时启动** registers the app for the current user. Hosting continues in the background after the last window closes. Open krdesk again from its menu bar icon, Finder, or Spotlight to bring back the app window and Dock icon.
+3. On the host, open **设置** and grant screen recording and accessibility permissions. If macOS requests an app restart, quit and open krdesk again. Turn on **允许远程协助** to share the Mac via IP, device ID, or both. Without a cloud sign-in, remote assistance uses IP. **登录时启动** registers the app for the current user. Hosting continues in the background after the last window closes. Open krdesk again from its menu bar icon, Finder, or Spotlight to bring back the app window and Dock icon.
 4. On the viewer, open **远程协助** and enter the host address, UDP port (default **47321**), and access code. On first connection, compare the fingerprint in the prompt with **查看本机设备指纹** on the host and choose **信任并连接**. krdesk remembers the verified fingerprint for that address and port. If the host identity changes, verify the replacement with the host before using **忘记设备** and connecting again. Set bitrate and frame rate in **设置 → 远程画质** or apply changes from the viewer toolbar during a connection.
 
 The host must be reachable over UDP from the viewer. Use a logged-in, unlocked Mac. The current host implementation captures the main display.
@@ -36,6 +36,7 @@ Tap or drag on the remote desktop to control it. Long-press or tap with two fing
 ## Xcode project
 
 - `src/apple/macOS` contains the Mac app and host code. `src/apple/iOS` contains the iPhone and iPad viewer UI. Both targets compile the QUIC client, viewer session and media playback in `src/apple/KRDeskClient`.
+- The Mac target groups scenes under `App` and window content under `Views/MainWindow` and `Views/ViewerWindow`. Both windows use components in `Views/Shared`. `Connections` owns local and P2P connection orchestration, `Cloud` owns the cloud account and signaling API, and `Host` owns capture, encoding, and host sessions.
 - `src/apple/KRDeskCore` contains the wire protocol and access-code logic. `src/apple/KRDeskCoreTests` contains the protocol tests. The Xcode project links this local Swift package and generates Swift Protobuf bindings from the shared schema during the build.
 - `src/apple/Configuration` contains app build settings and the Opus module declaration. `src/apple/Scripts` contains the release and dependency setup scripts. `src/apple/Checks` contains the standalone smoke checks.
 
@@ -69,4 +70,4 @@ The wire protocol and fixtures live in [docs/protocol](docs/protocol/krdesk-1.md
 
 Run the [Go cloud demo](src/cloud-platform-demo/README.md) to create an account and manage device registrations in the browser. The [cloud platform protocol](docs/protocol/cloud-platform.md) documents the client-facing HTTP API.
 
-On the host Mac, enable **允许同账号设备连接本机** under **设置 → 高级设置 → 云平台**. On a signed-in Mac or Android viewer, choose the host from the account's device list and select **进入桌面**. For cross-network connections, deploy the cloud API behind HTTPS and advertise a reachable UDP STUN server. See the [P2P protocol](docs/protocol/p2p.md).
+On the host Mac, enable **允许同帐号设备连接** under **设置 → 远程设置**. This setting works independently of **允许远程协助**. On a signed-in Mac or Android viewer, choose the host from the account's device list and select **进入桌面**. For cross-network connections, deploy the cloud API behind HTTPS and advertise a reachable UDP STUN server. See the [P2P protocol](docs/protocol/p2p.md).

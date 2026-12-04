@@ -4,52 +4,10 @@ import KRDeskCore
 import Observation
 
 @MainActor @Observable
-final class CloudConnections {
-    enum AccessMode: CaseIterable {
-        case ipAndID, ip, id
-
-        var title: String {
-            switch self {
-            case .ipAndID: "IP + ID"
-            case .ip: "仅 IP"
-            case .id: "仅 ID"
-            }
-        }
-    }
-
-    private struct IncomingAccess: Codable {
-        private struct PreviousAccess: Decodable {
-            enum CloudAccess: String, Decodable { case disabled, sameAccount, assistance }
-            let direct: Bool
-            let cloud: CloudAccess
-        }
-
-        var direct: Bool
-        var sameAccount: Bool
-        var assistance: Bool
-
-        static func load() -> Self {
-            let defaults = UserDefaults.standard
-            if let data = defaults.data(forKey: "incomingAccess") {
-                let decoder = JSONDecoder()
-                if let saved = try? decoder.decode(Self.self, from: data) { return saved }
-                if let previous = try? decoder.decode(PreviousAccess.self, from: data) {
-                    return Self(direct: previous.direct, sameAccount: previous.cloud != .disabled,
-                                assistance: previous.cloud == .assistance)
-                }
-            }
-            return Self(direct: defaults.bool(forKey: "hostEnabled"),
-                        sameAccount: defaults.bool(forKey: "cloud.hosting"), assistance: false)
-        }
-
-        func save() {
-            if let data = try? JSONEncoder().encode(self) { UserDefaults.standard.set(data, forKey: "incomingAccess") }
-        }
-    }
-
-    private var access = IncomingAccess.load()
-    var directEnabled: Bool { access.direct }
-    var sameAccountEnabled: Bool { access.sameAccount }
+final class RemoteConnections {
+    private var access = RemoteAccessSettings.load()
+    var assistanceEnabled: Bool { access.assistanceEnabled }
+    var sameAccountEnabled: Bool { access.sameAccountEnabled }
     private var announcedAccess: CloudSignaling.HostAccess?
     private(set) var connecting = false
     private(set) var viewerDeviceID: UUID?
@@ -60,20 +18,22 @@ final class CloudConnections {
     private let client: ClientController
     private var context: CloudSignaling?
 
-    var accessMode: AccessMode {
-        if access.assistance { return directEnabled ? .ipAndID : .id }
-        return .ip
+    var cloudSignedIn: Bool {
+        cloud.available && (cloud.session?.expiration ?? .distantPast) > .now
     }
+    var assistanceMode: RemoteAccessSettings.Mode { access.assistanceMode(cloudSignedIn: cloudSignedIn) }
+    private var ipEnabled: Bool { assistanceEnabled && assistanceMode != .id }
     var canUseDeviceID: Bool { cloud.signaling != nil && cloud.localDevice?.publicId != nil }
-    var idEnabled: Bool { canUseDeviceID && access.assistance }
+    var idEnabled: Bool { assistanceEnabled && assistanceMode != .ip && canUseDeviceID && !host.needsFixedCode }
     var idOnline: Bool { idEnabled && announcedAccess?.assistance == true }
-    var sameAccountOnline: Bool { cloud.signaling != nil && sameAccountEnabled && announcedAccess?.sameAccount == true }
 
     private var hostAccess: CloudSignaling.HostAccess {
         CloudSignaling.HostAccess(sameAccount: sameAccountEnabled, assistance: idEnabled)
     }
 
     @ObservationIgnored private var monitor: Task<Void, Never>?
+    @ObservationIgnored private var requestedIP = false
+    @ObservationIgnored private var requestedID = false
     @ObservationIgnored private var hostTask: Task<Void, Never>?
     @ObservationIgnored private var hostShutdown: Task<Void, Never>?
     @ObservationIgnored private var incoming: Task<Void, Never>?
@@ -89,7 +49,7 @@ final class CloudConnections {
 
     func start() {
         guard monitor == nil else { return }
-        restoreDirectAccess()
+        reconcile()
         monitor = Task { [weak self] in
             while !Task.isCancelled {
                 self?.reconcile()
@@ -98,29 +58,28 @@ final class CloudConnections {
         }
     }
 
-    func restoreDirectAccess() {
-        if directEnabled { host.start() }
+    func refreshAssistance() {
+        reconcile(retryIP: true)
     }
 
-    func setDirectAccess(_ enabled: Bool) {
-        access.direct = enabled
+    func setAssistanceEnabled(_ enabled: Bool) {
+        access.assistanceEnabled = enabled
         access.save()
-        if enabled { host.start() } else { host.stop() }
+        refreshAssistance()
     }
 
     func setSameAccountAccess(_ enabled: Bool) {
-        access.sameAccount = enabled
+        access.sameAccountEnabled = enabled
         access.save()
         if !enabled { revokeCloudAccess(assistance: false) }
         reconcile()
     }
 
-    func setAccessMode(_ mode: AccessMode) {
+    func setAssistanceMode(_ mode: RemoteAccessSettings.Mode) {
         guard mode == .ip || canUseDeviceID else { return }
-        access.assistance = mode != .ip
-        setDirectAccess(mode != .id)
-        if !access.assistance { revokeCloudAccess(assistance: true) }
-        reconcile()
+        access.mode = mode
+        access.save()
+        refreshAssistance()
     }
 
     private func revokeCloudAccess(assistance: Bool) {
@@ -210,7 +169,14 @@ final class CloudConnections {
         return (link, authentication)
     }
 
-    private func reconcile() {
+    private func reconcile(retryIP: Bool = false) {
+        let useIP = ipEnabled
+        if requestedIP != useIP || retryIP {
+            requestedIP = useIP
+            if useIP { host.start() }
+            else if host.listening { host.stop() }
+        }
+
         let current = cloud.signaling
         if context != current {
             stopHosting()
@@ -221,6 +187,8 @@ final class CloudConnections {
             context = current
         }
         let access = hostAccess
+        if requestedID && !access.assistance { revokeCloudAccess(assistance: true) }
+        requestedID = access.assistance
         if access.enabled, current != nil { host.refreshPermissions() }
         guard access.enabled, let api = current, host.desktop == .available else {
             if hostTask != nil { stopHosting(unavailable: access.enabled && current != nil) }
@@ -353,7 +321,7 @@ final class CloudConnections {
                 if let answer = invitation.answer { return answer }
                 throw P2PFailure("云平台返回了无效的连接应答。")
             case "pending": try await Task.sleep(for: .seconds(2))
-            default: throw P2PFailure("远程设备当前无法接入。")
+            default: throw P2PFailure("远程设备当前无法连接。")
             }
         }
         throw P2PFailure("等待远程设备应答超时。")
@@ -362,61 +330,5 @@ final class CloudConnections {
     private static func secret() -> String {
         Data((0..<32).map { _ in UInt8.random(in: 0...255) }).base64EncodedString()
             .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
-    }
-}
-
-@MainActor
-private final class IncomingCloudPath {
-    private var listener: QUICListener?
-    private var ready = false
-    private var failure: Error?
-    private var seen = false
-    var bridge: P2PBridge?
-    var link: (any SessionConnection)?
-
-    func listen(identity: DeviceIdentity) throws {
-        listener = try QUICListener(port: 0, identity: identity, bindHost: "127.0.0.1",
-                                    maximumUDPPayload: P2PBridge.maximumUDPPayload, accepted: { [weak self] link in
-            DispatchQueue.main.async {
-                guard let self, self.listener != nil, !self.seen else { link.stop(); return }
-                self.seen = true
-                self.link = link
-            }
-        }, state: { [weak self] state in
-            DispatchQueue.main.async {
-                switch state {
-                case .ready: self?.ready = true
-                case .failed(let error): self?.failure = error
-                case .waiting: break
-                }
-            }
-        })
-    }
-
-    func waitForPort() async throws -> UInt16 {
-        for _ in 0..<60 {
-            if let failure { throw failure }
-            if ready, let port = listener?.port, port != 0 { return port }
-            try await Task.sleep(for: .milliseconds(50))
-        }
-        throw P2PFailure("本机 QUIC 监听启动超时。")
-    }
-
-    func waitForConnection() async throws -> any SessionConnection {
-        for _ in 0..<160 {
-            if let failure { throw failure }
-            if let link { return link }
-            try await Task.sleep(for: .milliseconds(50))
-        }
-        throw P2PFailure("远程设备的 QUIC 握手超时。")
-    }
-
-    func stop() {
-        listener?.stop()
-        listener = nil
-        bridge?.stop()
-        bridge = nil
-        link?.stop()
-        link = nil
     }
 }
