@@ -19,6 +19,7 @@ final class HostController {
     private(set) var loginEnabled = false
     private(set) var status = "远程协助已关闭"
     private(set) var error = ""
+    private(set) var sharedFolder: URL?
 
     @ObservationIgnored private var listener: (any IncomingConnections)?
     @ObservationIgnored private var listenerID: UUID?
@@ -35,6 +36,7 @@ final class HostController {
     @ObservationIgnored private lazy var hevc = VideoEncoder.offersHEVC
 
     var canControlDesktop: Bool { screenPermission && inputPermission }
+    var canAcceptConnections: Bool { desktop == .available || sharedFolder != nil }
     var needsFixedCode: Bool { mode.usesFixed && !fixedConfigured }
 
     func launch() {
@@ -43,17 +45,44 @@ final class HostController {
         refreshPermissions()
         refreshLogin()
         installPresenceObservers()
+        if let bookmark = UserDefaults.standard.data(forKey: "sharedFilesFolder") {
+            var stale = false
+            sharedFolder = try? URL(resolvingBookmarkData: bookmark, options: [.withoutUI, .withoutMounting],
+                                    relativeTo: nil, bookmarkDataIsStale: &stale)
+        }
         do {
             fixed = try FixedCode.load()
             fixedConfigured = fixed != nil
         } catch { self.error = error.localizedDescription }
     }
 
+    func chooseSharedFolder() {
+        guard !connected else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.directoryURL = sharedFolder
+        panel.prompt = "共享"
+        guard panel.runModal() == .OK, let url = panel.url, !connected else { return }
+        do {
+            let bookmark = try url.bookmarkData(options: .minimalBookmark)
+            UserDefaults.standard.set(bookmark, forKey: "sharedFilesFolder")
+            sharedFolder = url
+            error = ""
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func clearSharedFolder() {
+        guard !connected else { return }
+        UserDefaults.standard.removeObject(forKey: "sharedFilesFolder")
+        sharedFolder = nil
+    }
+
     func start() {
         guard listener == nil else { return }
         error = ""
         refreshPermissions()
-        guard canControlDesktop else { return }
+        guard canControlDesktop || sharedFolder != nil else { return }
         guard let port = UInt16(portText), port >= 1024 else {
             error = "请输入 1024 至 65535 之间的 UDP 端口。"
             return
@@ -157,7 +186,7 @@ final class HostController {
     }
 
     private func updateInactiveStatus() {
-        let next = canControlDesktop ? "IP 远程协助未就绪" : "等待 macOS 授权"
+        let next = (canControlDesktop || sharedFolder != nil) ? "IP 远程协助未就绪" : "等待 macOS 授权"
         if status != next { status = next }
     }
 
@@ -205,7 +234,7 @@ final class HostController {
         refreshPermissions()
         let fixed = fixed
         let result = gate.admit(code, source: source, nowSeconds: uptimeMicroseconds() / 1_000_000,
-                                desktopAvailable: desktop == .available && sessions[id] != nil,
+                                desktopAvailable: serviceAvailable(for: id),
                                 matchesFixed: { fixed?.matches($0) == true })
         if result == .accepted {
             current = id
@@ -219,11 +248,16 @@ final class HostController {
     func admitCloud(for id: UUID) -> Wire.Result {
         refreshPermissions()
         guard current == nil else { return .busy }
-        guard desktop == .available, sessions[id]?.isCloud == true else { return .unavailable }
+        guard serviceAvailable(for: id), sessions[id]?.isCloud == true else { return .unavailable }
         current = id
         connected = true
         status = "云平台远程会话已连接"
         return .accepted
+    }
+
+    private func serviceAvailable(for id: UUID) -> Bool {
+        guard let session = sessions[id] else { return false }
+        return session.requiresDesktop ? desktop == .available : sharedFolder != nil
     }
 
     func ended(_ id: UUID, error: Error? = nil) {
@@ -264,14 +298,14 @@ final class HostController {
 
     private func checkPresence() {
         refreshPermissions()
-        if let current, desktop == .unavailable {
+        if let current, sessions[current]?.requiresDesktop == true, desktop == .unavailable {
             sessions[current]?.desktopUnavailable()
         }
         if listening, !connected { updateListeningStatus() }
     }
 
     private func updateListeningStatus() {
-        status = desktop == .available ? "等待连接 · UDP \(portText)" : "等待本机桌面可用"
+        status = canAcceptConnections ? "等待连接 · UDP \(portText)" : "等待本机桌面可用"
     }
 
     private func installPresenceObservers() {

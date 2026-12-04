@@ -204,6 +204,7 @@ async fn authenticate(
             codecs: vec![pb::Codec::H264 as i32],
             settings: Some(settings),
             features: FEATURES.into_iter().map(str::to_owned).collect(),
+            ..Default::default()
         },
     )
     .await?;

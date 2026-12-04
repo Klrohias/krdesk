@@ -64,6 +64,12 @@ Tap the floating button in the full-screen viewer to open the side menu. Drag th
 - Both modes support double tap, two-finger scrolling and two-finger tap for right click. A physical mouse and keyboard also work in the viewer. In mouse mode, pinch to zoom the local view up to 4×. Use the side menu to reset the view.
 - **键盘** in the side menu opens a docked input bar. **输入法** shows Android’s system IME and sends committed text to a host that supports `text-input`. **键盘** shows the built-in HID keyboard with modifier, function and navigation keys.
 
+## File transfer
+
+On the host Mac, choose a folder under **设置 → 远程设置 → 文件共享**. Enable remote assistance or same-account access for the connection path you want to use.
+
+In the macOS or Android viewer, enter the host's address or device ID in **远程协助** and select **文件传输**. For a same-account device, select **文件传输** on its details page. You can browse the shared folder and upload or download files. On macOS, a desktop session that negotiated file sharing also offers **文件传输** in its viewer menu.
+
 The wire protocol and fixtures live in [docs/protocol](docs/protocol/krdesk-1.md).
 
 ## Cloud platform demo

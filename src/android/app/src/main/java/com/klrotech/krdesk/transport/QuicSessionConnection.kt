@@ -8,6 +8,7 @@ import com.klrotech.krdesk.protocol.DatagramKind
 import com.klrotech.krdesk.protocol.Frame
 import com.klrotech.krdesk.protocol.RemotePointer
 import com.klrotech.krdesk.protocol.protobuf.Authentication
+import com.klrotech.krdesk.protocol.protobuf.Service
 import java.net.DatagramSocket
 import java.io.DataInputStream
 import java.io.IOException
@@ -97,6 +98,17 @@ private class QuicSessionConnection(
         val stream = link.createStream(true)
         stream.outputStream.write(ALPN.toByteArray(Charsets.US_ASCII))
         control = QuicControlChannel(stream)
+    }
+
+    override fun openService(service: Service): ServiceStream {
+        val stream = ServiceStream(link.createStream(true))
+        try {
+            stream.open(service)
+            return stream
+        } catch (failure: Throwable) {
+            stream.abort()
+            throw failure
+        }
     }
 
     override fun enableMedia() { mediaEnabled = true }

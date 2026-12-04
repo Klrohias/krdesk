@@ -5,6 +5,7 @@ import Security
 
 /// All Network.framework callbacks and connection state run on this queue.
 final class QUICLink: SessionConnection, @unchecked Sendable {
+    static let bidirectionalWindow = 3 // Control plus two service streams.
     private enum Role { case host, viewer }
     private enum Phase { case new, opening, active, draining, closed }
 
@@ -21,6 +22,9 @@ final class QUICLink: SessionConnection, @unchecked Sendable {
     private var controlStream: NWConnection?
     private var controlReady = false
     private var candidates: [ObjectIdentifier: NWConnection] = [:]
+    private var serviceHandlers: [KRService_Service: ServiceHandler] = [:]
+    private var serviceStreams: [ObjectIdentifier: ServiceStream] = [:]
+    private var serviceReceiveLimit = QUICLink.bidirectionalWindow
     private var decoder = Wire.ControlReader()
     private var peerFinished = false
     private var localFinished = false
@@ -97,6 +101,7 @@ final class QUICLink: SessionConnection, @unchecked Sendable {
                 return
             }
             phase = .draining
+            for transfer in serviceStreams.values { transfer.close() }
             let deadline = DispatchWorkItem { [self] in end(nil) }
             drainDeadline = deadline
             queue.asyncAfter(deadline: .now() + .seconds(2), execute: deadline)
@@ -153,6 +158,77 @@ final class QUICLink: SessionConnection, @unchecked Sendable {
     }
 
     func finishRecovery() { queue.async { [weak self] in self?.recoveryStreams.cancelSend() } }
+
+    func registerServices(_ handlers: [KRService_Service: ServiceHandler]) {
+        queue.async { [weak self] in self?.serviceHandlers = handlers }
+    }
+
+    func openService(_ service: KRService_Service) async throws -> ServiceStream {
+        let stream: ServiceStream = try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                guard self.role == .viewer, self.phase == .active, self.serviceStreams.count < 2, let connection = self.extract(datagram: false) else {
+                    continuation.resume(throwing: QUICError.channel)
+                    return
+                }
+                let stream = self.trackService(connection, incoming: false)
+                connection.start(queue: self.queue)
+                continuation.resume(returning: stream)
+            }
+        }
+        do {
+            try Task.checkCancellation()
+            try await stream.open(service)
+            return stream
+        } catch {
+            stream.close()
+            throw error
+        }
+    }
+
+    private func trackService(_ connection: NWConnection, incoming: Bool) -> ServiceStream {
+        let identifier = ObjectIdentifier(connection)
+        let stream = ServiceStream(connection, queue: queue) { [weak self] success in
+            guard let self else { return }
+            self.serviceStreams[identifier] = nil
+            if incoming { self.returnServiceCredit(connection) }
+            if success {
+                // Allow the buffered final FIN to drain before releasing the flow.
+                self.queue.asyncAfter(deadline: .now() + .seconds(2)) { connection.cancel() }
+            }
+        }
+        serviceStreams[identifier] = stream
+        return stream
+    }
+
+    private func returnServiceCredit(_ connection: NWConnection) {
+        guard phase == .active else { return }
+        serviceReceiveLimit += 1
+        if let metadata = connection.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata,
+           serviceReceiveLimit > metadata.localMaxStreamsBidirectional {
+            metadata.localMaxStreamsBidirectional = serviceReceiveLimit
+        }
+    }
+
+    private func routeService(_ connection: NWConnection) {
+        guard phase == .active, !serviceHandlers.isEmpty, serviceStreams.count < 2 else {
+            returnServiceCredit(connection)
+            connection.cancel()
+            return
+        }
+        connection.stateUpdateHandler = nil
+        let stream = trackService(connection, incoming: true)
+        let handlers = serviceHandlers
+        Task {
+            do {
+                let service = try await stream.readService()
+                guard let handler = handlers[service] else { throw Wire.Error.unsupported }
+                try await handler(stream)
+                stream.close(success: true)
+            } catch {
+                stream.close()
+            }
+        }
+    }
 
     private func setupError(_ error: Error?) -> QUICError {
         if pinCheck?.rejected == true { return .deviceChanged }
@@ -223,8 +299,10 @@ final class QUICLink: SessionConnection, @unchecked Sendable {
                 self.candidates[key] = nil
                 guard let id = self.streamIdentifier(stream) else { stream.cancel(); return }
                 switch id & 3 {
-                case 0 where self.role == .host && self.phase == .opening && self.controlStream == nil:
+                case 0 where id == 0 && self.role == .host && self.phase == .opening && self.controlStream == nil:
                     self.installControl(stream, outbound: false)
+                case 0 where id != 0 && self.role == .host, 1 where self.role == .viewer:
+                    self.routeService(stream)
                 case 3 where self.role == .viewer && self.phase == .active:
                     self.recoveryStreams.receive(stream, queue: self.queue) { [weak self] in self?.recovery?($0) }
                 case 3 where self.role == .viewer:
@@ -344,6 +422,9 @@ final class QUICLink: SessionConnection, @unchecked Sendable {
         recoveryStreams.close()
         group.cancel()
         let callback = closed
+        for stream in serviceStreams.values { stream.close() }
+        serviceStreams.removeAll()
+        serviceHandlers.removeAll()
         ready = nil
         control = nil
         video = nil

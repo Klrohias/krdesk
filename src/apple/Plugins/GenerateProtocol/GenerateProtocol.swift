@@ -5,7 +5,8 @@ import PackagePlugin
 struct GenerateProtocol: BuildToolPlugin {
     func createBuildCommands(context: PluginContext, target: Target) throws -> [Command] {
         let schemaDirectory = context.package.directoryURL.deletingLastPathComponent().appending(path: "protocol")
-        let schema = schemaDirectory.appending(path: "control.proto")
+        let names = ["control", "service", "desktop", "files"]
+        let schemas = names.map { schemaDirectory.appending(path: "\($0).proto") }
         let outputDirectory = context.pluginWorkDirectoryURL
         let protoc = try context.tool(named: "protoc").url
         let swiftGenerator = try context.tool(named: "protoc-gen-swift").url
@@ -18,10 +19,9 @@ struct GenerateProtocol: BuildToolPlugin {
                 "--plugin=protoc-gen-swift=\(swiftGenerator.path)",
                 "--swift_out=\(outputDirectory.path)",
                 "--swift_opt=Visibility=Public",
-                schema.path,
-            ],
-            inputFiles: [schema, protoc, swiftGenerator],
-            outputFiles: [outputDirectory.appending(path: "control.pb.swift")]
+            ] + schemas.map(\.path),
+            inputFiles: schemas + [protoc, swiftGenerator],
+            outputFiles: names.map { outputDirectory.appending(path: "\($0).pb.swift") }
         )]
     }
 }

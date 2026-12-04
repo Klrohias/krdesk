@@ -2,13 +2,13 @@
 set -eu
 
 usage() {
-    printf 'Usage: %s media | transport [--load] | p2p\n' "$0" >&2
+    printf 'Usage: %s media | transport [--load] | p2p | files\n' "$0" >&2
     exit 2
 }
 
 check=${1:-}
 case "$check" in
-    media|p2p) [ "$#" -eq 1 ] || usage ;;
+    media|p2p|files) [ "$#" -eq 1 ] || usage ;;
     transport)
         if [ "$#" -ne 1 ]; then
             [ "$#" -eq 2 ] && [ "$2" = --load ] || usage
@@ -39,6 +39,8 @@ compile_probe() {
 
 if [ "$check" = p2p ]; then
     compile_probe "$app/Connections/P2P/P2PNetwork.swift" "$app/Connections/P2P/P2PBridge.swift" "$project_dir/Checks/P2PProbe.swift"
+elif [ "$check" = files ]; then
+    compile_probe "$app/Host/Files/SharedFiles.swift" "$client/Files/FileTransferClient.swift" "$project_dir/Checks/FileTransferProbe.swift"
 elif [ "$check" = media ]; then
     "$project_dir/Scripts/prepare-opus.sh"
     compile_probe -I "$project_dir/Configuration/COpus" -Xcc "-I$project_dir/.build/opus/include" \

@@ -7,10 +7,12 @@ import androidx.compose.runtime.setValue
 import com.klrotech.krdesk.cloud.CloudConnection
 import com.klrotech.krdesk.device.Endpoint
 import com.klrotech.krdesk.device.RemoteTarget
+import com.klrotech.krdesk.files.FileTransferClient
 import com.klrotech.krdesk.input.InputMode
 import com.klrotech.krdesk.media.supportedCodecs
 import com.klrotech.krdesk.protocol.RemotePointer
 import com.klrotech.krdesk.protocol.protobuf.Result
+import com.klrotech.krdesk.protocol.protobuf.Service
 import com.klrotech.krdesk.session.AdmissionRejected
 import com.klrotech.krdesk.session.Quality
 import com.klrotech.krdesk.session.Session
@@ -32,6 +34,7 @@ internal class ViewerModel(
     private val target: RemoteTarget,
     private val cloud: CloudConnection?,
     initialQuality: Quality,
+    val service: Service = Service.SERVICE_DESKTOP,
 ) {
     private data class Connection(val connector: SessionConnector, val codeKey: String?, val fingerprint: String? = null)
     private data class AccessCode(val value: String, val remember: Boolean = false, val saved: Boolean = false)
@@ -44,6 +47,8 @@ internal class ViewerModel(
     private var surface: Surface? = null
     private var sequence = 0
 
+    var fileTransfer by mutableStateOf<FileTransferClient?>(null)
+        private set
     var quality by mutableStateOf(initialQuality)
     var finished by mutableStateOf(false)
         private set
@@ -77,7 +82,7 @@ internal class ViewerModel(
     }
 
     fun start() {
-        if (supportedCodecs.isEmpty()) return finish("此设备没有可用的 H.264 或 HEVC 解码器。")
+        if (service == Service.SERVICE_DESKTOP && supportedCodecs.isEmpty()) return finish("此设备没有可用的 H.264 或 HEVC 解码器。")
         when (target) {
             is RemoteTarget.Direct -> {
                 val endpoint = target.endpoint
@@ -166,22 +171,23 @@ internal class ViewerModel(
     }
 
     private fun startSession() {
-        val surface = surface ?: return
+        if (service == Service.SERVICE_DESKTOP && surface == null) return
         val connection = connection ?: return
         val code = accessCode ?: return
         if (finished || session != null) return
         accessCode = null
         val direct = target as? RemoteTarget.Direct
-        val remote = Session(connection.connector, code.value, quality, surface,
+        val remote = Session(connection.connector, code.value, quality, surface, service,
             verified = {
                 scope.launch {
                     val pin = connection.fingerprint
                     if (!finished && direct != null && pin != null) preferences.verified(direct.endpoint, pin)
                 }
             },
-            connected = { textInput ->
+            connected = { textInput, files ->
                 scope.launch {
                     if (!finished) {
+                        fileTransfer = files
                         connected = true
                         supportsTextInput = textInput
                         if (direct != null) preferences.record(direct.endpoint)
@@ -228,6 +234,7 @@ internal class ViewerModel(
         pendingTrust = null
         codePrompt = null
         accessCode = null
+        fileTransfer = null
         connected = false
         dimensions = null
         supportsTextInput = false

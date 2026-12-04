@@ -34,8 +34,11 @@ struct SettingsView: View {
                     hostSettings
                 }
                 .frame(maxWidth: .infinity)
-                streamSettings
-                    .frame(maxWidth: .infinity)
+                VStack(spacing: 18) {
+                    streamSettings
+                    sharedFilesSettings
+                }
+                .frame(maxWidth: .infinity)
             }
             if !host.error.isEmpty {
                 Text(host.error).font(.callout).foregroundStyle(.red).textSelection(.enabled)
@@ -83,6 +86,25 @@ struct SettingsView: View {
                 Text(host.loginStatus).font(.caption).foregroundStyle(.secondary)
             }
         }
+    }
+
+    private var sharedFilesSettings: some View {
+        DeskCard(title: "文件共享", icon: "folder") {
+            if let folder = host.sharedFolder {
+                Text(folder.path).font(.callout).textSelection(.enabled)
+            }
+            Text("允许通过远程协助或同帐号连接，在此文件夹内浏览、上传和下载文件。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack {
+                Button("选择共享文件夹…", action: host.chooseSharedFolder)
+                if host.sharedFolder != nil {
+                    Button("停止共享", action: host.clearSharedFolder)
+                }
+            }
+            .disabled(host.connected)
+        }
+        .onChange(of: host.sharedFolder) { _, _ in connections.refreshSharedFiles() }
     }
 
     private var streamSettings: some View {

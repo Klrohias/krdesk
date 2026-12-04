@@ -27,6 +27,7 @@ import com.klrotech.krdesk.R
 import com.klrotech.krdesk.cloud.CloudDevice
 import com.klrotech.krdesk.cloud.CloudModel
 import com.klrotech.krdesk.device.RemoteTarget
+import com.klrotech.krdesk.protocol.protobuf.Service
 import com.klrotech.krdesk.ui.components.PrimaryButton
 import com.klrotech.krdesk.ui.session.RemoteSessionActivity
 import com.klrotech.krdesk.viewer.ViewerPreferences
@@ -61,9 +62,9 @@ class CloudDeviceActivity : ComponentActivity() {
                 if (device == null) {
                     Text(if (cloud.loading) "正在读取设备…" else "设备已移除或当前不可用。")
                 } else {
-                    DeviceDetail(device, cloud, connect = {
-                        RemoteSessionActivity.open(this@CloudDeviceActivity, RemoteTarget.AccountDevice(id), preferences.quality)
-                    })
+                    DeviceDetail(device, cloud) { service ->
+                        RemoteSessionActivity.open(this@CloudDeviceActivity, RemoteTarget.AccountDevice(id), preferences.quality, service)
+                    }
                 }
                 cloud.error?.let { Text(it, color = MiuixTheme.colorScheme.error) }
             }
@@ -80,7 +81,7 @@ class CloudDeviceActivity : ComponentActivity() {
 private val remoteTools = listOf("文件传输", "端口映射", "终端", "关机", "重启")
 
 @Composable
-private fun DeviceDetail(device: CloudDevice, cloud: CloudModel, connect: () -> Unit) {
+private fun DeviceDetail(device: CloudDevice, cloud: CloudModel, connect: (Service) -> Unit) {
     val colors = MiuixTheme.colorScheme
     val unavailable = cloud.connectionIssue(device)
     var showingActions by remember { mutableStateOf(false) }
@@ -96,7 +97,7 @@ private fun DeviceDetail(device: CloudDevice, cloud: CloudModel, connect: () -> 
     Card(Modifier.fillMaxWidth()) {
         Column {
             Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f)
-                .clickable(enabled = unavailable == null, role = Role.Button, onClick = connect)) {
+                .clickable(enabled = unavailable == null, role = Role.Button) { connect(Service.SERVICE_DESKTOP) }) {
                 Image(painterResource(R.drawable.device_wallpaper), contentDescription = null,
                     modifier = Modifier.matchParentSize(), contentScale = ContentScale.Crop)
                 Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(60.dp)
@@ -111,7 +112,10 @@ private fun DeviceDetail(device: CloudDevice, cloud: CloudModel, connect: () -> 
                 fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
             remoteTools.forEach { title ->
                 Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(1.dp).background(colors.dividerLine))
-                Row(Modifier.fillMaxWidth().clickable(enabled = device.online, role = Role.Button) { tool = title }
+                val files = title == "文件传输"
+                Row(Modifier.fillMaxWidth().clickable(enabled = if (files) unavailable == null else device.online, role = Role.Button) {
+                    if (files) connect(Service.SERVICE_FILES) else tool = title
+                }
                     .padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(title, Modifier.weight(1f), color = if (device.online) colors.onSurface else colors.onSurfaceSecondary)
                     Text("›", color = colors.onSurfaceSecondary)

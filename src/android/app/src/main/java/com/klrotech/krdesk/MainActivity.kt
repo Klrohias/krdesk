@@ -40,7 +40,7 @@ class MainActivity : ComponentActivity() {
                     ViewerHome(
                         preferences, history, cloud,
                         refreshHistory = { history = preferences.history },
-                        openSession = { RemoteSessionActivity.open(this, it, preferences.quality) },
+                        openSession = { target, service -> RemoteSessionActivity.open(this, target, preferences.quality, service) },
                         openDevice = { CloudDeviceActivity.open(this, it.id) },
                         openSettings = { startActivity(Intent(this, CloudSettingsActivity::class.java)) },
                         openAccount = { startActivity(Intent(this, CloudAccountActivity::class.java)) },

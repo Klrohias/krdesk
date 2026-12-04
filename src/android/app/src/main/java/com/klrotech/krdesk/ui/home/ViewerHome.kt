@@ -15,6 +15,7 @@ import com.klrotech.krdesk.cloud.CloudDevice
 import com.klrotech.krdesk.cloud.CloudModel
 import com.klrotech.krdesk.device.Endpoint
 import com.klrotech.krdesk.device.RemoteTarget
+import com.klrotech.krdesk.protocol.protobuf.Service
 import com.klrotech.krdesk.ui.components.HomeHeading
 import com.klrotech.krdesk.viewer.ViewerPreferences
 import top.yukonga.miuix.kmp.basic.Button
@@ -33,7 +34,7 @@ internal fun ViewerHome(
     history: List<Endpoint>,
     cloud: CloudModel,
     refreshHistory: () -> Unit,
-    openSession: (RemoteTarget) -> Unit,
+    openSession: (RemoteTarget, Service) -> Unit,
     openDevice: (CloudDevice) -> Unit,
     openSettings: () -> Unit,
     openAccount: () -> Unit,
@@ -66,7 +67,7 @@ internal fun ViewerHome(
         Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
             when (tab) {
                 HomeTab.DEVICES -> DeviceList(cloud, openAccount, openDevice) {
-                    openSession(RemoteTarget.AccountDevice(it.id))
+                    openSession(RemoteTarget.AccountDevice(it.id), Service.SERVICE_DESKTOP)
                 }
                 HomeTab.ASSISTANCE -> ConnectionPage(
                     address, { address = it }, preferences, history, cloud, refreshHistory, openSession,

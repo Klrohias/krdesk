@@ -102,7 +102,7 @@ final class RemoteConnections {
         connecting = false
     }
 
-    func connect(_ device: CloudDevice, openViewer: @escaping @MainActor () -> Void) {
+    func connect(_ device: CloudDevice, service: KRService_Service = .desktop, openViewer: @escaping @MainActor () -> Void) {
         guard let api = cloud.signaling, device.canConnect, cloud.localDevice?.id != device.id,
               !connecting, !client.connecting, !client.canShowViewer else { return }
         connecting = true
@@ -116,7 +116,7 @@ final class RemoteConnections {
             }
             do {
                 let (link, authentication) = try await makeViewerLink(to: .registered(device.id), api: api)
-                if client.connectCloud(link, authentication: authentication) {
+                if client.connectCloud(link, authentication: authentication, service: service) {
                     openViewer()
                 } else {
                     viewerError = client.error.isEmpty ? "已有远程连接正在使用。" : client.error
@@ -127,7 +127,7 @@ final class RemoteConnections {
         }
     }
 
-    func connect(deviceID: String) throws -> Bool {
+    func connect(deviceID: String, service: KRService_Service = .desktop) throws -> Bool {
         guard deviceID.utf8.count == 9, deviceID.first != "0", deviceID.utf8.allSatisfy({ (48...57).contains($0) }) else {
             throw P2PFailure("请输入 9 位设备 ID。")
         }
@@ -135,7 +135,7 @@ final class RemoteConnections {
         guard cloud.localDevice?.publicId != nil else { throw P2PFailure("本机尚未取得设备 ID，请刷新设备列表并确认云平台已升级。") }
         guard cloud.localDevice?.publicId != deviceID else { throw P2PFailure("不能连接本机。") }
         guard !connecting else { throw P2PFailure("已有连接尝试正在进行。") }
-        return client.connectAssistance(deviceID: deviceID, endpoint: api.endpoint) { [weak self] in
+        return client.connectAssistance(deviceID: deviceID, endpoint: api.endpoint, service: service) { [weak self] in
             guard let self else { throw CancellationError() }
             return try await self.makeViewerLink(to: .assistance(deviceID), api: api)
         }
@@ -169,6 +169,11 @@ final class RemoteConnections {
         return (link, authentication)
     }
 
+    func refreshSharedFiles() {
+        if ipEnabled, !host.listening { host.start() }
+        reconcile()
+    }
+
     private func reconcile(retryIP: Bool = false) {
         let useIP = ipEnabled
         if requestedIP != useIP || retryIP {
@@ -190,7 +195,7 @@ final class RemoteConnections {
         if requestedID && !access.assistance { revokeCloudAccess(assistance: true) }
         requestedID = access.assistance
         if access.enabled, current != nil { host.refreshPermissions() }
-        guard access.enabled, let api = current, host.desktop == .available else {
+        guard access.enabled, let api = current, host.canAcceptConnections else {
             if hostTask != nil { stopHosting(unavailable: access.enabled && current != nil) }
             return
         }
@@ -292,7 +297,7 @@ final class RemoteConnections {
             let link = try await attempt.waitForConnection()
             try await api.consume(invitation.id)
             try Task.checkCancellation()
-            guard cloud.signaling == api, hostAccess.permits(invitation), host.desktop == .available else { link.stop(); return }
+            guard cloud.signaling == api, hostAccess.permits(invitation), host.canAcceptConnections else { link.stop(); return }
             guard let quic = link as? QUICLink else { link.stop(); throw P2PFailure("无法创建云平台 QUIC 会话。") }
             attempt.link = nil
             quic.transportCleanup = { Task { @MainActor in attempt.stop() } }

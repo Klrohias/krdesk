@@ -170,7 +170,10 @@ struct CloudDeviceDetailView: View {
             .font(.headline)
 
             VStack(spacing: 0) {
-                toolRow("文件传输", icon: "folder")
+                toolRow("文件传输", icon: "folder") {
+                    connections.connect(device, service: .files) { openWindow(id: AppWindow.viewer) }
+                }
+                .disabled(connectionUnavailableReason != nil)
                 Divider()
                 toolRow("端口映射", icon: "arrow.left.arrow.right")
                 Divider()
@@ -187,10 +190,8 @@ struct CloudDeviceDetailView: View {
         }
     }
 
-    private func toolRow(_ title: LocalizedStringKey, icon: String) -> some View {
-        Button {
-            showingPlaceholder = true
-        } label: {
+    private func toolRow(_ title: LocalizedStringKey, icon: String, action: (() -> Void)? = nil) -> some View {
+        Button(action: action ?? { showingPlaceholder = true }) {
             HStack(spacing: 10) {
                 Image(systemName: icon)
                     .foregroundStyle(DeskStyle.accent)

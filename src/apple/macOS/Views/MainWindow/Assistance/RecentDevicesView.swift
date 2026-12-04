@@ -39,7 +39,7 @@ struct RecentDevicesView: View {
             Button("连接", systemImage: "arrow.up.right") { prepareConnection(device.target) }
                 .buttonStyle(.bordered)
                 .accessibilityLabel("连接到 \(device.target.address)")
-                .disabled(client.connecting || client.active != nil)
+                .disabled(client.connecting || client.canShowViewer)
         }
         .padding(.vertical, 10)
     }

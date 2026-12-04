@@ -213,7 +213,11 @@ async fn serve(
         ensure!(hello.kind == ControlType::Hello, "期望 Hello");
         let hello = hello.decode::<pb::Hello>()?;
         let settings = hello.settings.unwrap_or_default();
-        let rejected = if !wire::valid_settings(settings) {
+        let rejected = if hello.primary_service != pb::Service::Unspecified as i32
+            && hello.primary_service != pb::Service::Desktop as i32
+        {
+            Some(pb::Result::Unsupported)
+        } else if !wire::valid_settings(settings) {
             Some(pb::Result::InvalidSettings)
         } else if !hello.codecs.contains(&(pb::Codec::H264 as i32)) {
             Some(pb::Result::Unsupported)
@@ -251,6 +255,7 @@ async fn serve(
                 codec: pb::Codec::H264 as i32,
                 desktop: desktop as i32,
                 features: features.clone(),
+                ..Default::default()
             },
         )
         .await?;

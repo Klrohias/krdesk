@@ -6,13 +6,20 @@ struct ViewerView: View {
     let window: ViewerWindowController
     @State private var showingFloatingMenu = false
     @State private var showingStreamSettings = false
+    @State private var showingFiles = false
     @State private var showingConnectionInfo = false
+
+    private var desktopSession: Bool { client.primaryService == .desktop }
 
     var body: some View {
         ZStack {
             Color.black
-            ViewerCanvas(client: client, configuration: client.configuration)
-            if client.canShowViewer, client.configuration == nil {
+            if client.primaryService == .files, let files = client.fileTransfer {
+                FileBrowserView(client: files)
+            } else if desktopSession {
+                ViewerCanvas(client: client, configuration: client.configuration)
+            }
+            if client.canShowViewer, client.configuration == nil, (desktopSession || client.fileTransfer == nil) {
                 VStack(spacing: 10) {
                     if (client.connecting && client.accessCodePrompt == nil) || client.active != nil {
                         ProgressView().controlSize(.small).tint(.white)
@@ -36,11 +43,12 @@ struct ViewerView: View {
             }
         }
         .frame(minWidth: 750, minHeight: 340)
+        .navigationTitle(desktopSession ? "krdesk — 远程桌面" : "krdesk — 文件传输")
         .tint(DeskStyle.accent)
         .toolbar {
             if !window.isFullScreen {
                 ToolbarItem {
-                    Menu { menuItems } label: { Label("远程控制菜单", systemImage: "ellipsis") }
+                    Menu { menuItems } label: { Label("会话菜单", systemImage: "ellipsis") }
                         .menuIndicator(.hidden)
                 }
             }
@@ -53,6 +61,19 @@ struct ViewerView: View {
             if termination != nil {
                 showingFloatingMenu = false
                 showingStreamSettings = false
+                showingFiles = false
+            }
+        }
+        .sheet(isPresented: $showingFiles) {
+            if let files = client.fileTransfer {
+                VStack(spacing: 0) {
+                    FileBrowserView(client: files)
+                    Button("完成") { showingFiles = false }
+                        .keyboardShortcut(.cancelAction)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .padding()
+                }
+                .frame(minWidth: 550, minHeight: 380)
             }
         }
         .sheet(isPresented: $showingStreamSettings) {
@@ -74,18 +95,27 @@ struct ViewerView: View {
     }
 
     @ViewBuilder private var menuItems: some View {
-        Button {
-            showingFloatingMenu = false
-            client.muted.toggle()
-        } label: {
-            Label(client.muted ? "恢复远程声音" : "静音", systemImage: client.muted ? "speaker.slash" : "speaker.wave.2")
+        if desktopSession {
+            Button {
+                showingFloatingMenu = false
+                client.muted.toggle()
+            } label: {
+                Label(client.muted ? "恢复远程声音" : "静音", systemImage: client.muted ? "speaker.slash" : "speaker.wave.2")
+            }
+            Button("远程画质", systemImage: "slider.horizontal.3") {
+                showingFloatingMenu = false
+                releaseRemoteInput()
+                showingStreamSettings = true
+            }
+            .disabled(client.active == nil)
+            if client.fileTransfer != nil {
+                Button("文件传输", systemImage: "folder") {
+                    showingFloatingMenu = false
+                    releaseRemoteInput()
+                    showingFiles = true
+                }
+            }
         }
-        Button("远程画质", systemImage: "slider.horizontal.3") {
-            showingFloatingMenu = false
-            releaseRemoteInput()
-            showingStreamSettings = true
-        }
-        .disabled(client.active == nil)
         Toggle("查看连接信息", isOn: Binding(get: { showingConnectionInfo }, set: {
             showingConnectionInfo = $0
             showingFloatingMenu = false
@@ -102,7 +132,7 @@ struct ViewerView: View {
             showingFloatingMenu = false
             client.disconnect()
         }
-        .disabled(client.active == nil && !client.connecting)
+        .disabled(!client.canShowViewer)
     }
 
     private var connectionInfo: some View {

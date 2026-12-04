@@ -20,6 +20,8 @@ protocol SessionConnection: AnyObject, Sendable {
     func sendPointer(_ pointer: Wire.Pointer)
     func sendRecovery(_ frame: Wire.VideoFrame)
     func finishRecovery()
+    func registerServices(_ handlers: [KRService_Service: ServiceHandler])
+    func openService(_ service: KRService_Service) async throws -> ServiceStream
 }
 
 extension SessionConnection {

@@ -19,6 +19,9 @@ final class HostSession {
     private var textInput = false
     private var recoveryFollowup = false
     private var updating = false
+    private var primaryService = KRService_Service.desktop
+    private var negotiatedServices: Set<KRService_Service> = []
+    var requiresDesktop: Bool { primaryService == .desktop }
 
     private enum Stage { case hello, code, active, closed }
 
@@ -86,14 +89,25 @@ final class HostSession {
             switch (stage, message.type) {
             case (.hello, .hello):
                 let hello = try message.decode(Wire.Hello.self)
-                let requested = try hello.requestedSettings()
-                guard requested.supportedByMac, let codec = host.negotiate(hello) else {
-                    link.send(.authResult, Wire.Reply(requested.supportedByMac ? .unsupported : .invalidSettings))
+                primaryService = hello.primaryService == .unspecified ? .desktop : hello.primaryService
+                if host.sharedFolder != nil, primaryService == .files || hello.services.contains(.files) {
+                    negotiatedServices.insert(.files)
+                }
+                if primaryService != .desktop, !negotiatedServices.contains(primaryService) {
+                    link.send(.authResult, Wire.Reply(.unsupported))
                     terminate(gracefully: true)
                     return
                 }
-                self.codec = codec
-                settings = requested
+                if primaryService == .desktop {
+                    let requested = try hello.requestedSettings()
+                    guard requested.supportedByMac, let codec = host.negotiate(hello) else {
+                        link.send(.authResult, Wire.Reply(requested.supportedByMac ? .unsupported : .invalidSettings))
+                        terminate(gracefully: true)
+                        return
+                    }
+                    self.codec = codec
+                    settings = requested
+                }
                 fec = hello.features.contains("xor8")
                 textInput = hello.features.contains("text-input")
                 recoveryFollowup = hello.features.contains("recovery-followup")
@@ -101,11 +115,22 @@ final class HostSession {
                 if textInput { features.append("text-input") }
                 if recoveryFollowup { features.append("recovery-followup") }
                 stage = .code
-                link.send(.welcome, Wire.Welcome(codec: codec, desktop: host.desktop, features: features))
+                var welcome = primaryService == .desktop
+                    ? Wire.Welcome(codec: codec, desktop: host.desktop, features: features)
+                    : Wire.Welcome()
+                welcome.primaryService = hello.primaryService
+                welcome.services = negotiatedServices.sorted { $0.rawValue < $1.rawValue }
+                link.send(.welcome, welcome)
             case (.code, .authenticate):
                 let auth = try message.decode(Wire.Authentication.self)
+                var handlers: [KRService_Service: ServiceHandler] = [:]
+                if negotiatedServices.contains(.files), let folder = host.sharedFolder {
+                    handlers[.files] = SharedFiles(root: folder).serve
+                }
                 let result: Wire.Result
-                if let cloud {
+                if negotiatedServices.contains(.files), handlers[.files] == nil {
+                    result = .unavailable
+                } else if let cloud {
                     if !cloud.matches(auth) {
                         result = .invalidCode
                     } else if let source = cloud.codeSource {
@@ -117,20 +142,21 @@ final class HostSession {
                     result = auth.cloudSession.isEmpty && auth.cloudProof.isEmpty
                         ? host.admit(auth.code, from: address, for: id) : .invalidCode
                 }
-                link.send(.authResult, Wire.Reply(result, settings: result == .accepted ? settings : nil))
+                if result == .accepted { link.registerServices(handlers) }
+                link.send(.authResult, Wire.Reply(result, settings: result == .accepted && primaryService == .desktop ? settings : nil))
                 guard result == .accepted else { terminate(gracefully: true); return }
                 stage = .active
-                startCapture()
-            case (.active, .settings):
+                if primaryService == .desktop { startCapture() }
+            case (.active, .settings) where primaryService == .desktop:
                 update(try message.decode(Wire.Settings.self))
-            case (.active, .keyframeRequest):
+            case (.active, .keyframeRequest) where primaryService == .desktop:
                 _ = try message.decode(Wire.Empty.self)
                 capture?.requestKeyframe()
-            case (.active, .keyframeAck):
+            case (.active, .keyframeAck) where primaryService == .desktop:
                 let ref = try message.decode(Wire.FrameRef.self)
                 if let capture { capture.acknowledge(ref) }
                 else { pendingCaptureAck = ref }
-            case (.active, .input):
+            case (.active, .input) where primaryService == .desktop:
                 guard message.body.count <= 1024 else { throw Wire.Error.badLength }
                 let input = try message.decode(Wire.Input.self)
                 guard input.kind != .text || textInput else { throw Wire.Error.unsupported }

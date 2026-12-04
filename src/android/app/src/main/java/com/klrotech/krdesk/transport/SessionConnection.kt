@@ -5,6 +5,7 @@ import com.klrotech.krdesk.protocol.Control
 import com.klrotech.krdesk.protocol.Frame
 import com.klrotech.krdesk.protocol.RemotePointer
 import com.klrotech.krdesk.protocol.protobuf.Authentication
+import com.klrotech.krdesk.protocol.protobuf.Service
 import kotlinx.coroutines.channels.ReceiveChannel
 
 /** Application channels over a peer-verified connection, independent of how the peer was reached. */
@@ -15,6 +16,7 @@ internal interface SessionConnection : AutoCloseable {
     val audio: ReceiveChannel<AudioPacket>
     val recovery: ReceiveChannel<Frame>
 
+    fun openService(service: Service): ServiceStream
     fun enableMedia()
     fun sendPointer(point: RemotePointer)
 }

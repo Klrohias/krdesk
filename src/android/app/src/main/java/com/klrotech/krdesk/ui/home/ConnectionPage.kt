@@ -20,6 +20,7 @@ import androidx.compose.ui.window.Dialog
 import com.klrotech.krdesk.cloud.CloudModel
 import com.klrotech.krdesk.device.Endpoint
 import com.klrotech.krdesk.device.RemoteTarget
+import com.klrotech.krdesk.protocol.protobuf.Service
 import com.klrotech.krdesk.ui.components.HomeHeading
 import com.klrotech.krdesk.ui.components.PrimaryButton
 import com.klrotech.krdesk.ui.components.QualityDialog
@@ -45,7 +46,7 @@ internal fun ConnectionPage(
     history: List<Endpoint>,
     cloud: CloudModel,
     refreshHistory: () -> Unit,
-    openSession: (RemoteTarget) -> Unit,
+    openSession: (RemoteTarget, Service) -> Unit,
 ) {
     val focus = LocalFocusManager.current
     val scope = rememberCoroutineScope()
@@ -69,7 +70,7 @@ internal fun ConnectionPage(
         }
     }
 
-    fun connect() {
+    fun connect(service: Service = Service.SERVICE_DESKTOP) {
         focus.clearFocus()
         credentialError = null
         val value = address.trim()
@@ -79,10 +80,10 @@ internal fun ConnectionPage(
                 target == null -> inputError = "请输入有效的 9 位设备 ID。"
                 cloud.connection == null -> inputError = "请先登录支持直连的云平台。"
                 cloud.localDevice?.publicId == target -> inputError = "不能连接本机。"
-                else -> openSession(target)
+                else -> openSession(target, service)
             }
         } else if (endpoint != null) {
-            openSession(RemoteTarget.Direct(endpoint))
+            openSession(RemoteTarget.Direct(endpoint), service)
         } else {
             inputError = "请输入有效的远程地址，例如 127.0.0.1:47321。"
         }
@@ -108,7 +109,12 @@ internal fun ConnectionPage(
                         }
                     }
                     (inputError ?: credentialError)?.let { Text(it, color = colors.error) }
-                    PrimaryButton("连接", Modifier.fillMaxWidth(), enabled = address.isNotBlank(), action = ::connect)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PrimaryButton("连接", Modifier.weight(1f), enabled = address.isNotBlank()) { connect() }
+                        Button(enabled = address.isNotBlank(), onClick = { connect(Service.SERVICE_FILES) }) {
+                            Text("文件传输")
+                        }
+                    }
                 }
             }
             Text("最近连接", fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 4.dp))

@@ -1,3 +1,4 @@
+import KRDeskCore
 import SwiftUI
 
 struct ConnectView: View {
@@ -10,7 +11,7 @@ struct ConnectView: View {
     @Environment(\.openWindow) private var openWindow
 
     private var addressLabel: LocalizedStringKey { cloud.enabled ? "设备 ID 或远程地址" : "远程地址" }
-    private var busy: Bool { connections.connecting || client.connecting || client.active != nil }
+    private var busy: Bool { connections.connecting || client.connecting || client.canShowViewer }
 
     var body: some View {
         DeskCard(title: "发起远程连接", icon: "arrow.up.right") {
@@ -33,12 +34,12 @@ struct ConnectView: View {
                 Text("正在建立 P2P 连接…").font(.callout).foregroundStyle(.secondary)
             } else if !client.error.isEmpty {
                 Text(client.error).font(.callout).foregroundStyle(.red).textSelection(.enabled)
-            } else if client.connecting || client.active != nil {
+            } else if client.connecting || client.canShowViewer {
                 Text(client.status).font(.callout).foregroundStyle(.secondary)
             }
             HStack {
                 if busy {
-                    Button(client.active == nil ? "取消连接" : "断开连接") {
+                    Button(client.connecting || connections.connecting ? "取消连接" : "断开连接") {
                         if connections.connecting { connections.cancelOutgoing() } else { client.disconnect() }
                     }
                         .buttonStyle(.bordered)
@@ -51,7 +52,9 @@ struct ConnectView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
-                        .keyboardShortcut(.defaultAction)
+                    .keyboardShortcut(.defaultAction)
+                    Button("文件传输", systemImage: "folder") { connect(service: .files) }
+                        .disabled(client.address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .controlSize(.large)
@@ -64,17 +67,19 @@ struct ConnectView: View {
         }
     }
 
-    private func connect() {
+    private func connect() { connect(service: .desktop) }
+
+    private func connect(service: KRService_Service) {
         guard !busy else { return }
         inputError = nil
         let value = client.address.trimmingCharacters(in: .whitespacesAndNewlines)
         if cloud.enabled, !value.isEmpty, value.utf8.allSatisfy({ (48...57).contains($0) }) {
             do {
-                if try connections.connect(deviceID: value) { showViewer() }
+                if try connections.connect(deviceID: value, service: service) { showViewer() }
             } catch {
                 inputError = error.localizedDescription
             }
-        } else if client.connectDirect() {
+        } else if client.connectDirect(service: service) {
             showViewer()
         }
     }

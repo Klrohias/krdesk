@@ -17,6 +17,8 @@ import com.klrotech.krdesk.KRDeskApplication
 import com.klrotech.krdesk.device.Endpoint
 import com.klrotech.krdesk.device.RemoteTarget
 import com.klrotech.krdesk.session.Quality
+import com.klrotech.krdesk.protocol.protobuf.Service
+import com.klrotech.krdesk.ui.files.FileBrowser
 import com.klrotech.krdesk.viewer.ViewerModel
 import com.klrotech.krdesk.viewer.ViewerPreferences
 import java.util.UUID
@@ -28,6 +30,7 @@ import top.yukonga.miuix.kmp.theme.lightColorScheme
 
 class RemoteSessionActivity : ComponentActivity() {
     private val scope = MainScope()
+    private var choosingDocument = false
     private lateinit var viewer: ViewerModel
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -37,7 +40,10 @@ class RemoteSessionActivity : ComponentActivity() {
         val cloud = (application as KRDeskApplication).cloud
         val preferences = ViewerPreferences(applicationContext)
         val quality = Quality(intent.getIntExtra("bitrate", preferences.quality.bitrate), intent.getIntExtra("fps", preferences.quality.fps))
-        viewer = ViewerModel(preferences, scope, target, cloud.connection, quality)
+        val service = if (intent.getIntExtra("service", 0) == Service.SERVICE_FILES.number) {
+            Service.SERVICE_FILES
+        } else Service.SERVICE_DESKTOP
+        viewer = ViewerModel(preferences, scope, target, cloud.connection, quality, service)
         setContent {
             val dark = isSystemInDarkTheme()
             val colors = remember(dark) { if (dark) darkColorScheme() else lightColorScheme() }
@@ -48,8 +54,12 @@ class RemoteSessionActivity : ComponentActivity() {
                 LaunchedEffect(viewer.finished, viewer.error) {
                     if (viewer.finished && viewer.error == null) finish()
                 }
-                LaunchedEffect(viewer.connected) { updateSystemBars(viewer.connected) }
-                RemoteDesktop(viewer)
+                if (service == Service.SERVICE_FILES) {
+                    FileBrowser(viewer.fileTransfer, viewer.status, { choosingDocument = it }, viewer::disconnect)
+                } else {
+                    LaunchedEffect(viewer.connected) { updateSystemBars(viewer.connected) }
+                    RemoteDesktop(viewer)
+                }
                 SessionPrompts(viewer, close = ::finish)
             }
         }
@@ -73,7 +83,7 @@ class RemoteSessionActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        if (!isChangingConfigurations && ::viewer.isInitialized) {
+        if (!choosingDocument && !isChangingConfigurations && ::viewer.isInitialized) {
             viewer.disconnect()
             finish()
         }
@@ -93,8 +103,14 @@ class RemoteSessionActivity : ComponentActivity() {
     }
 
     companion object {
-        internal fun open(context: Context, target: RemoteTarget, quality: Quality) {
+        internal fun open(
+            context: Context,
+            target: RemoteTarget,
+            quality: Quality,
+            service: Service = Service.SERVICE_DESKTOP,
+        ) {
             val intent = Intent(context, RemoteSessionActivity::class.java)
+                .putExtra("service", service.number)
                 .putExtra("bitrate", quality.bitrate).putExtra("fps", quality.fps)
             when (target) {
                 is RemoteTarget.Direct -> intent.putExtra("address", target.endpoint.label)

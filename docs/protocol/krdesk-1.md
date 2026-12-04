@@ -1,6 +1,6 @@
 # krdesk/1
 
-krdesk carries an interactive desktop session over QUIC. A viewer initiates a connection to a host. UDP port 47321 is the default for direct connections and the host can choose another port. The [connection architecture](connection-architecture.md) describes how connection establishment hands off to the application session.
+krdesk carries [desktop and device services](services.md) over QUIC. A viewer initiates a connection to a host. UDP port 47321 is the default for direct connections and the host can choose another port. The [connection architecture](connection-architecture.md) describes how connection establishment hands off to the application session.
 
 ## Transport and authentication
 
@@ -8,7 +8,7 @@ Use QUIC v1 with TLS 1.3 and the ASCII ALPN `krdesk/1`. Both peers enable the RF
 
 The host certificate uses ECDSA P-256. Before sending an access code, the viewer verifies that SHA-256 over the leaf certificate's DER SubjectPublicKeyInfo exactly matches the trusted fingerprint. TLS verifies proof of possession of the corresponding private key. For an unknown host, the Apple and Windows viewers obtain the certificate fingerprint in a TLS probe with no application streams. The viewer displays the endpoint and full SHA-256 fingerprint for the user to compare with the host's fingerprint through a trusted channel. Upon confirmation, the viewer starts a fresh QUIC connection pinned to that fingerprint. It remembers the fingerprint per host and port after the pinned connection opens. If a remembered fingerprint changes, the viewer blocks the connection and requires the user to explicitly forget the device and confirm it again. The persisted fingerprint record remains `krdesk:v1:` followed by the unpadded base64url encoding of the 32-byte fingerprint.
 
-The control state advances through `hello → welcome → authenticate → authResult`. A host may return a rejection in place of `welcome`. Open a new connection after a rejection. Media and input are valid only after `authResult` with result `accepted`. A host can signal desktop unavailability through `status` before closing. A viewer can send `ping` after authentication and the host replies with the same sequence in `pong`. Both ends close an idle connection after approximately ten seconds without incoming traffic. Release pressed keys and pointer buttons when the viewer sends `releaseAll`, the connection closes or the desktop becomes unavailable.
+The control state advances through `hello → welcome → authenticate → authResult`. A host may return a rejection in place of `welcome`. Open a new connection after a rejection. Media, input and negotiated [service streams](services.md) are valid only after `authResult` with result `accepted`. A host can signal desktop unavailability through `status` before closing. A viewer can send `ping` after authentication and the host replies with the same sequence in `pong`. Both ends close an idle connection after approximately ten seconds without incoming traffic. Release pressed keys and pointer buttons when the viewer sends `releaseAll`, the connection closes or the desktop becomes unavailable.
 
 The [same-account cloud path](p2p.md) supplies an invitation ID and proof in `Authentication` after checking the host's cloud-advertised public key. The cloud host accepts these fields on the connection for that invitation. Direct connections use the `code` field.
 
@@ -16,7 +16,7 @@ The macOS host admits one viewer, reserves the session and rotates its temporary
 
 ## Control records
 
-Each record starts with a one-byte `ControlType`, followed by a big-endian unsigned 32-bit body length and that many bytes of Protocol Buffers binary data. Body length is 0–65,536 bytes. [`src/protocol/control.proto`](../../src/protocol/control.proto) defines the type numbers and payloads. Close on invalid framing, unknown record types, malformed payloads or messages that are invalid for the current state. `Empty` normally serializes to zero bytes. Unknown Protobuf fields can be ignored. The ALPN and stream preface remain `krdesk/1` for this internal revision. Update both peers together when moving from the earlier JSON encoding.
+Each record starts with a one-byte `ControlType`, followed by a big-endian unsigned 32-bit body length and that many bytes of Protocol Buffers binary data. Body length is 0–65,536 bytes. [`src/protocol/control.proto`](../../src/protocol/control.proto) defines the type numbers and handshake payloads. [Desktop payloads](../../src/protocol/desktop.proto) define the settings, media configuration, status and input. Close on invalid framing, unknown record types, malformed payloads or messages that are invalid for the current state. `Empty` normally serializes to zero bytes. Unknown Protobuf fields can be ignored. The ALPN and stream preface remain `krdesk/1` for this internal revision. Update both peers together when moving from the earlier JSON encoding.
 
 | Payload | Control records | Direction |
 |---|---|---|
@@ -32,7 +32,7 @@ Each record starts with a one-byte `ControlType`, followed by a big-endian unsig
 | `Status` | `status` | Host → viewer |
 | `Clock` | `ping`, `pong` | Viewer → host for `ping`, host → viewer for `pong` |
 
-`Hello` carries the requested settings. Unknown codec values in its offer can be skipped. `Welcome` selects a concrete offered codec and reports a concrete desktop state. `authResult` includes the applied settings on success. `settingsResult` always carries the settings in effect after the request. The macOS viewer and host support 30 and 60 fps and use 500,000–50,000,000 bit/s for the video target. Send a new `videoConfig` and an initial recovery frame for a new generation.
+For Desktop, `Hello` carries the requested settings. Unknown codec values in its offer can be skipped. `Welcome` selects a concrete offered codec and reports a concrete desktop state. `authResult` includes the applied settings on success. `settingsResult` always carries the settings in effect after the request. The macOS viewer and host support 30 and 60 fps and use 500,000–50,000,000 bit/s for the video target. Send a new `videoConfig` and an initial recovery frame for a new generation.
 
 Advertise `xor8` in `Hello` and enable it only if returned in `Welcome`. Feature strings are the extension point for relative pointer input, gamepads, additional recovery schemes and desktop capabilities.
 

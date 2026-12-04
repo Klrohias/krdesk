@@ -14,11 +14,11 @@ extension Wire {
 extension Wire.Settings: Wire.ControlPayload {
     public static let controlTypes: [Wire.Message] = [.settings]
 
-    public init(protobuf: KRControl_Settings) throws {
+    public init(protobuf: KRDesktop_Settings) throws {
         try self.init(bitrate: protobuf.bitrate, fps: narrow(protobuf.fps))
     }
 
-    public func protobuf() -> KRControl_Settings {
+    public func protobuf() -> KRDesktop_Settings {
         .with {
             $0.bitrate = bitrate
             $0.fps = UInt32(fps)
@@ -57,7 +57,9 @@ extension KRControl_Hello: Wire.ControlPayload {
         return try .init(protobuf: settings)
     }
 
-    public func validateControl() throws { _ = try requestedSettings() }
+    public func validateControl() throws {
+        if primaryService == .unspecified || primaryService == .desktop { _ = try requestedSettings() }
+    }
 }
 
 extension KRControl_Welcome: Wire.ControlPayload {
@@ -71,8 +73,10 @@ extension KRControl_Welcome: Wire.ControlPayload {
     }
 
     public func validateControl() throws {
-        guard codec == .h264 || codec == .hevc else { throw Wire.Error.unsupported }
-        try desktop.validateControl()
+        if primaryService == .unspecified || primaryService == .desktop {
+            guard codec == .h264 || codec == .hevc else { throw Wire.Error.unsupported }
+            try desktop.validateControl()
+        }
     }
 }
 
@@ -107,14 +111,14 @@ extension KRControl_Reply: Wire.ControlPayload {
 extension Wire.VideoConfig: Wire.ControlPayload {
     public static let controlTypes: [Wire.Message] = [.videoConfig]
 
-    public init(protobuf: KRControl_VideoConfig) throws {
+    public init(protobuf: KRDesktop_VideoConfig) throws {
         guard protobuf.codec == .h264 || protobuf.codec == .hevc else { throw Wire.Error.unsupported }
         guard protobuf.width > 0, protobuf.height > 0 else { throw Wire.Error.badMessage }
         self.init(generation: protobuf.generation, codec: protobuf.codec, width: try narrow(protobuf.width),
                   height: try narrow(protobuf.height), parameterSets: protobuf.parameterSets)
     }
 
-    public func protobuf() -> KRControl_VideoConfig {
+    public func protobuf() -> KRDesktop_VideoConfig {
         .with {
             $0.generation = generation
             $0.codec = codec
@@ -128,11 +132,11 @@ extension Wire.VideoConfig: Wire.ControlPayload {
 extension Wire.FrameRef: Wire.ControlPayload {
     public static let controlTypes: [Wire.Message] = [.keyframeAck]
 
-    public init(protobuf: KRControl_FrameRef) {
+    public init(protobuf: KRDesktop_FrameRef) {
         self.init(generation: protobuf.generation, sequence: protobuf.sequence)
     }
 
-    public func protobuf() -> KRControl_FrameRef {
+    public func protobuf() -> KRDesktop_FrameRef {
         .with {
             $0.generation = generation
             $0.sequence = sequence
@@ -140,7 +144,7 @@ extension Wire.FrameRef: Wire.ControlPayload {
     }
 }
 
-extension KRControl_Status: Wire.ControlPayload {
+extension KRDesktop_Status: Wire.ControlPayload {
     public static let controlTypes: [Wire.Message] = [.status]
     public init(_ desktop: Wire.Desktop) {
         self.init()
@@ -157,14 +161,14 @@ extension KRControl_Clock: Wire.ControlPayload {
     }
 }
 
-extension KRControl_Empty: Wire.ControlPayload {
+extension KRService_Empty: Wire.ControlPayload {
     public static let controlTypes: [Wire.Message] = [.keyframeRequest, .close]
 }
 
 extension Wire.Input: Wire.ControlPayload {
     public static let controlTypes: [Wire.Message] = [.input]
 
-    public init(protobuf: KRControl_Input) throws {
+    public init(protobuf: KRDesktop_Input) throws {
         switch protobuf.event {
         case .key(let event) where event.hasDown:
             self.init(.key, key: try narrow(event.usage), down: event.down)
@@ -182,7 +186,7 @@ extension Wire.Input: Wire.ControlPayload {
         }
     }
 
-    public func protobuf() throws -> KRControl_Input {
+    public func protobuf() throws -> KRDesktop_Input {
         switch kind {
         case .key:
             guard let key, let down else { throw Wire.Error.badMessage }
@@ -221,11 +225,11 @@ extension Wire.Input: Wire.ControlPayload {
 }
 
 private extension Wire.Pointer {
-    init(protobuf: KRControl_Pointer) throws {
+    init(protobuf: KRDesktop_Pointer) throws {
         self.init(sequence: protobuf.sequence, x: try narrow(protobuf.x), y: try narrow(protobuf.y))
     }
 
-    var protobuf: KRControl_Pointer {
+    var protobuf: KRDesktop_Pointer {
         .with {
             $0.sequence = sequence
             $0.x = UInt32(x)

@@ -1,0 +1,24 @@
+syntax = "proto3";
+
+package com.klrotech.krdesk.protocol;
+
+option swift_prefix = "KRService_";
+option java_package = "com.klrotech.krdesk.protocol.protobuf";
+option java_multiple_files = true;
+option csharp_namespace = "KRDesk.Protocol.Protobuf";
+
+enum Service {
+  SERVICE_UNSPECIFIED = 0;
+  SERVICE_DESKTOP = 1;
+  SERVICE_FILES = 2;
+  SERVICE_TERMINAL = 3;
+  SERVICE_PORT_FORWARDING = 4;
+  SERVICE_WALLPAPER = 5;
+}
+
+// The first framed message on an authenticated service stream.
+message ServiceOpen {
+  Service service = 1;
+}
+
+message Empty {}

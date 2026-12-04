@@ -1,0 +1,78 @@
+syntax = "proto3";
+
+package com.klrotech.krdesk.protocol;
+
+option swift_prefix = "KRDesktop_";
+option java_package = "com.klrotech.krdesk.protocol.protobuf";
+option java_multiple_files = true;
+option csharp_namespace = "KRDesk.Protocol.Protobuf";
+
+import "service.proto";
+
+enum Codec {
+  CODEC_UNSPECIFIED = 0;
+  CODEC_H264 = 1;
+  CODEC_HEVC = 2;
+}
+
+enum Desktop {
+  DESKTOP_UNSPECIFIED = 0;
+  DESKTOP_AVAILABLE = 1;
+  DESKTOP_UNAVAILABLE = 2;
+}
+
+message Settings {
+  uint32 bitrate = 1; // Bits per second.
+  uint32 fps = 2;     // Range 0..65535. Endpoints negotiate supported rates.
+}
+
+message VideoConfig {
+  uint32 generation = 1;
+  Codec codec = 2;
+  uint32 width = 3;  // Range 1..65535.
+  uint32 height = 4; // Range 1..65535.
+  repeated bytes parameter_sets = 5; // Raw NAL units without length prefixes.
+}
+
+message FrameRef {
+  uint32 generation = 1;
+  uint32 sequence = 2;
+}
+
+message Status {
+  Desktop desktop = 1;
+}
+
+message Pointer {
+  uint32 sequence = 1;
+  uint32 x = 2; // Range 0..65535. Origin is the top-left of the display.
+  uint32 y = 3; // Range 0..65535.
+}
+
+message Input {
+  message Key {
+    uint32 usage = 1; // USB HID keyboard usage on page 0x07, range 0..65535.
+    optional bool down = 2;
+  }
+
+  message Button {
+    uint32 button = 1; // 0 left, 1 right, 2 middle.
+    optional bool down = 2;
+    Pointer pointer = 3;
+    optional uint32 clicks = 4; // Range 0..255. Defaults to 1 when omitted.
+  }
+
+  message Scroll {
+    Pointer pointer = 1;
+    sint32 dx = 2; // Signed 16-bit scroll delta in pixels.
+    sint32 dy = 3;
+  }
+
+  oneof event {
+    Key key = 1;
+    Button button = 2;
+    Scroll scroll = 3;
+    Empty release_all = 4;
+    string text = 5; // Committed IME text. Requires the text-input feature.
+  }
+}

@@ -32,13 +32,14 @@ struct IncomingAssistanceCard: View {
 
             if !host.canControlDesktop {
                 HStack {
-                    Text("开启前，请先允许录屏与系统录音及辅助功能。")
+                    Text("控制桌面需要录屏与系统录音和辅助功能权限。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button("前往权限设置", action: openSettings)
                 }
-            } else if host.connected {
+            }
+            if host.connected {
                 Button("断开会话", action: host.disconnect)
             }
         }
@@ -115,7 +116,7 @@ struct IncomingAssistanceCard: View {
     private var incomingStatus: String {
         if host.connected { return host.status }
         if !connections.assistanceEnabled { return "远程协助已关闭" }
-        if !host.canControlDesktop { return "等待 macOS 授权" }
+        if !host.canControlDesktop, host.sharedFolder == nil { return "等待 macOS 授权" }
         if host.needsFixedCode { return "请先设置固定验证码" }
         if connections.idOnline { return host.listening ? "\(host.status) · ID 在线" : "等待连接 · ID 在线" }
         if !host.listening, connections.assistanceMode != .ip { return "正在准备 ID 远程协助…" }

@@ -12,7 +12,7 @@ func quicOptions() -> NWProtocolQUIC.Options {
     options.initialMaxStreamDataBidirectionalLocal = 128 * 1024
     options.initialMaxStreamDataBidirectionalRemote = 128 * 1024
     options.initialMaxStreamDataUnidirectional = Wire.maximumFrameBytes + Wire.VideoFrame.recoveryHeaderBytes
-    options.initialMaxStreamsBidirectional = 2
+    options.initialMaxStreamsBidirectional = QUICLink.bidirectionalWindow
     options.initialMaxStreamsUnidirectional = RecoveryStreams.receiveWindow
     options.idleTimeout = 10_000
     sec_protocol_options_set_min_tls_protocol_version(options.securityProtocolOptions, .TLSv13)

@@ -15,16 +15,16 @@ public enum Wire {
 
     public typealias Message = KRControl_ControlType
 
-    public typealias Codec = KRControl_Codec
-    public typealias Desktop = KRControl_Desktop
+    public typealias Codec = KRDesktop_Codec
+    public typealias Desktop = KRDesktop_Desktop
     public typealias Result = KRControl_Result
     public typealias Hello = KRControl_Hello
     public typealias Welcome = KRControl_Welcome
     public typealias Authentication = KRControl_Authentication
     public typealias Reply = KRControl_Reply
-    public typealias Status = KRControl_Status
+    public typealias Status = KRDesktop_Status
     public typealias Clock = KRControl_Clock
-    public typealias Empty = KRControl_Empty
+    public typealias Empty = KRService_Empty
 
     public struct Settings: Equatable, Sendable {
         public var bitrate: UInt32

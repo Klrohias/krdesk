@@ -8,6 +8,8 @@ final class ViewerSession: @unchecked Sendable {
     private let link: any SessionConnection
     private var authentication: Wire.Authentication?
     private let settings: Wire.Settings
+    private let service: KRService_Service
+    private var acceptedServices = Set<KRService_Service>()
     private let codecs: [Wire.Codec]
     private var stage = Stage.transport
     private var codec: Wire.Codec?
@@ -48,14 +50,16 @@ final class ViewerSession: @unchecked Sendable {
         self.init(link: link, authentication: Wire.Authentication(code: code), settings: settings)
     }
 
-    init(link: any SessionConnection, authentication: Wire.Authentication, settings: Wire.Settings) {
+    init(link: any SessionConnection, authentication: Wire.Authentication, settings: Wire.Settings,
+         service: KRService_Service = .desktop) {
         self.link = link
         self.authentication = authentication
         self.settings = settings
+        self.service = service
         codecs = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) ? [.h264, .hevc] : [.h264]
     }
 
-    func start(verified: @escaping () -> Void, accepted: @escaping (Wire.Settings, Bool) -> Void,
+    func start(verified: @escaping () -> Void, accepted: @escaping (Wire.Settings?, Bool, Set<KRService_Service>) -> Void,
                configured: @escaping (Wire.VideoConfig) -> Void,
                render: @escaping (DecodedVideoImage) -> Void, settings: @escaping (Wire.Result, Wire.Settings) -> Void,
                statistics: @escaping (String) -> Void, problem: @escaping (Error) -> Void,
@@ -78,7 +82,14 @@ final class ViewerSession: @unchecked Sendable {
             self.admissionTimeout = deadline
             self.link.queue.asyncAfter(deadline: .now() + .seconds(8), execute: deadline)
             verified()
-            self.link.send(.hello, Wire.Hello(codecs: self.codecs, settings: self.settings, features: ["xor8", "text-input"]))
+            var hello = self.service == .desktop
+                ? Wire.Hello(codecs: self.codecs, settings: self.settings, features: ["xor8", "text-input"])
+                : Wire.Hello()
+            if self.service != .desktop { hello.primaryService = self.service }
+            #if os(macOS)
+            hello.services = [.files]
+            #endif
+            self.link.send(.hello, hello)
         }
         link.control = { [weak self] message in
             guard let self, self.stage != .closed else { return }
@@ -86,7 +97,12 @@ final class ViewerSession: @unchecked Sendable {
                 switch (self.stage, message.type) {
                 case (.welcome, .welcome):
                     let welcome = try message.decode(Wire.Welcome.self)
-                    guard let authentication = self.authentication, self.codecs.contains(welcome.codec) else { throw ClientError.unexpectedMessage }
+                    let service = welcome.primaryService == .unspecified ? .desktop : welcome.primaryService
+                    guard service == self.service else { throw ClientError.serviceUnavailable }
+                    guard let authentication = self.authentication,
+                          service != .desktop || self.codecs.contains(welcome.codec) else { throw ClientError.unexpectedMessage }
+                    self.acceptedServices = Set(welcome.services).intersection([.files])
+                    if service != .desktop, !self.acceptedServices.contains(service) { throw ClientError.serviceUnavailable }
                     self.codec = welcome.codec
                     self.fec = welcome.features.contains("xor8")
                     self.textInput = welcome.features.contains("text-input")
@@ -95,14 +111,22 @@ final class ViewerSession: @unchecked Sendable {
                     self.link.send(.authenticate, authentication)
                 case (.authorization, .authResult), (.welcome, .authResult):
                     let reply = try message.decode(Wire.Reply.self)
-                    guard reply.result == .accepted else { throw ClientError.result(reply.result) }
-                    guard self.stage == .authorization, let applied = try reply.appliedSettings(), applied.supportedByMac else { throw ClientError.unexpectedMessage }
+                    guard reply.result == .accepted else {
+                        if self.service != .desktop, reply.result == .unsupported || reply.result == .unavailable {
+                            throw ClientError.serviceUnavailable
+                        }
+                        throw ClientError.result(reply.result)
+                    }
+                    let applied = try reply.appliedSettings()
+                    guard self.stage == .authorization, self.service != .desktop || applied?.supportedByMac == true else {
+                        throw ClientError.unexpectedMessage
+                    }
                     self.stage = .active
                     self.admissionTimeout?.cancel()
                     self.admissionTimeout = nil
-                    accepted(applied, self.textInput)
+                    accepted(applied, self.textInput, self.acceptedServices)
                     self.installTimer(statistics: statistics)
-                case (.active, .videoConfig):
+                case (.active, .videoConfig) where self.service == .desktop:
                     let config = try message.decode(Wire.VideoConfig.self)
                     try self.configure(config)
                     configured(config)
@@ -110,7 +134,7 @@ final class ViewerSession: @unchecked Sendable {
                         self.pendingRecovery = nil
                         self.receiveRecovery(frame)
                     }
-                case (.active, .settingsResult):
+                case (.active, .settingsResult) where self.service == .desktop:
                     let reply = try message.decode(Wire.Reply.self)
                     guard let applied = try reply.appliedSettings(), applied.supportedByMac else { throw ClientError.unexpectedMessage }
                     settings(reply.result, applied)

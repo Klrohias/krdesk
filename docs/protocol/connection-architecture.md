@@ -5,8 +5,8 @@ The application session uses the same channels whether a peer is reached at an I
 | Layer | Responsibility |
 |---|---|
 | Connection establishment | Resolve the target and produce a peer-verified connection. The direct implementation handles address resolution, QUIC setup and device fingerprint verification. |
-| Connection channels | Open and frame the reliable control stream, demultiplex datagrams, deliver a bounded keyframe recovery stream, and close pending operations when the connection ends. |
-| Application session | Negotiate codecs and quality, authenticate the access code or one-time invitation proof, and decide when media and input may be consumed. |
+| Connection channels | Open and frame the reliable control stream, demultiplex datagrams, deliver bounded recovery and service streams, and close pending operations when the connection ends. |
+| Application session | Negotiate native services, authenticate the access code or one-time invitation proof, and apply the selected services’ admission policies. |
 | Media and input | Capture, encode, reassemble, decode and present the desktop. Apply keyboard and pointer events after access is granted. |
 
 The control stream carries Protobuf records. Video shards, Opus packets and pointer movement use the QUIC DATAGRAM extension with distinct queue budgets. A recovery frame travels on a separate unidirectional stream, and its acknowledgement travels on the control stream. These are independent application channels on one QUIC connection. The layouts and test vectors are specified in [krdesk/1](krdesk-1.md) and [test vectors](test-vectors.md).
@@ -32,9 +32,9 @@ Windows uses Quinn for QUIC streams and DATAGRAM and rustls to verify proof of p
 
 `src/apple/Checks/run.sh transport --load` and `cargo test --manifest-path src/windows/Cargo.toml transport::tests` exercise connection setup, DATAGRAM traffic and repeated recovery streams. The default Windows test transports QUIC packets through memory. On a machine with working loopback UDP, run the Windows socket check with `cargo test --manifest-path src/windows/Cargo.toml windows_dual_stack_udp -- --ignored`.
 
-## Additional reliable channels
+## Native services
 
-Future reliable features need a negotiated stream type and a bounded stream router at the association layer. Use a dedicated reliable stream per terminal session, transfer or forwarded connection. Give each type its own authorization, flow control, cancellation and concurrency limits. Validate the channel type and authorization before delivering any content to a feature. Reserve the existing control stream for admission, negotiation and small coordination messages. A future stream router can claim a negotiated stream at the current inbound classification point before assigning it to a channel owner.
+The [service protocol](services.md) negotiates the session purpose and additional services on the control stream. The host dispatches authenticated reliable streams by their service identifiers. The first such service is [Files](file-transfer.md). Desktop media retains its datagram and recovery streams.
 
 ## Cloud device routing
 

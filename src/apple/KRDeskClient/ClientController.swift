@@ -48,7 +48,7 @@ struct RecentDevice: Codable, Identifiable {
 }
 
 enum ClientError: LocalizedError {
-    case result(Wire.Result), unexpectedMessage, audio(Error)
+    case result(Wire.Result), unexpectedMessage, serviceUnavailable, audio(Error)
     var errorDescription: String? {
         switch self {
         case .result(.invalidCode): "访问验证码不正确。"
@@ -58,6 +58,7 @@ enum ClientError: LocalizedError {
         case .result(.unsupported): "两台设备没有共同支持的视频编码格式。"
         case .result(.invalidSettings): "远程设备无法应用此画质设置。"
         case .result, .unexpectedMessage: "远程设备发送了意外的协议消息。"
+        case .serviceUnavailable: "远程端未提供此服务。文件传输需要对方选择共享文件夹。"
         case .audio(let error): "音频输出不可用（\(error.localizedDescription)）"
         }
     }
@@ -74,6 +75,8 @@ final class ClientController {
     var customMbps = "12"
     var fps: UInt16 = 60
     private(set) var active: Wire.Settings?
+    private(set) var fileTransfer: FileTransferClient?
+    private(set) var primaryService = KRService_Service.desktop
     private(set) var configuration: Wire.VideoConfig?
     private(set) var supportsTextInput = false
     private(set) var connecting = false
@@ -113,12 +116,14 @@ final class ClientController {
         let target: Target
         let code: String?
         let settings: Wire.Settings
+        var service = KRService_Service.desktop
     }
 
     private struct DirectConnection {
         let target: Target
         let settings: Wire.Settings
         let pin: DevicePin
+        let service: KRService_Service
         var credentialKey: String { Self.credentialKey(for: target, pin: pin) }
 
         static func credentialKey(for target: Target, pin: DevicePin) -> String {
@@ -130,6 +135,7 @@ final class ClientController {
         let deviceID: String
         let credentialKey: String
         let settings: Wire.Settings
+        let service: KRService_Service
         let connect: @MainActor () async throws -> (any SessionConnection, Wire.Authentication)
     }
 
@@ -162,7 +168,7 @@ final class ClientController {
     var target: Target? { Target(host, port: port) }
     var remembered: Bool { target.map(isTrusted) == true }
     var canInput: Bool { active != nil && configuration != nil }
-    var canShowViewer: Bool { pendingConnection == nil && (connecting || active != nil) }
+    var canShowViewer: Bool { pendingConnection == nil && (connecting || active != nil || fileTransfer != nil) }
 
     init(connectionProvider: any ViewerConnectionProvider = DirectQUICConnections()) {
         self.connectionProvider = connectionProvider
@@ -191,7 +197,7 @@ final class ClientController {
         return prepareDirectConnection(request)
     }
 
-    func connectDirect() -> Bool {
+    func connectDirect(service: KRService_Service = .desktop) -> Bool {
         guard !connecting, session == nil else { return false }
         error = ""
         let value = address.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -199,9 +205,9 @@ final class ClientController {
             error = "请输入有效的远程地址，例如 127.0.0.1:11111。"
             return false
         }
-        guard let settings = requested() else { return false }
+        guard let settings = settings(for: service) else { return false }
         address = target.address
-        return prepareDirectConnection(PendingConnection(target: target, code: nil, settings: settings))
+        return prepareDirectConnection(PendingConnection(target: target, code: nil, settings: settings, service: service))
     }
 
     private func prepareDirectConnection(_ request: PendingConnection) -> Bool {
@@ -247,7 +253,7 @@ final class ClientController {
     }
 
     private func startSession(_ request: PendingConnection, pin: DevicePin) -> Bool {
-        let direct = DirectConnection(target: request.target, settings: request.settings, pin: pin)
+        let direct = DirectConnection(target: request.target, settings: request.settings, pin: pin, service: request.service)
         if let code = request.code { return startDirectSession(direct, code: code, source: .supplied) }
         if let code = Self.savedCode(for: direct.credentialKey) {
             return startDirectSession(direct, code: code, source: .saved)
@@ -274,6 +280,7 @@ final class ClientController {
 
     private func requestAccessCode(for direct: DirectConnection, error: String? = nil) {
         viewerTermination = nil
+        primaryService = direct.service
         codeConnection = direct
         accessCodePrompt = AccessCodePrompt(address: direct.target.address, error: error)
         connecting = true
@@ -285,7 +292,7 @@ final class ClientController {
         do {
             let link = try connectionProvider.connect(host: target.host, port: target.port, pin: direct.pin)
             installSession(link, authentication: Wire.Authentication(code: code), settings: direct.settings,
-                           direct: direct, codeSource: source)
+                           service: direct.service, direct: direct, codeSource: source)
             return true
         } catch {
             finishConnection(error: error)
@@ -293,22 +300,23 @@ final class ClientController {
         }
     }
 
-    func connectCloud(_ link: any SessionConnection, authentication: Wire.Authentication) -> Bool {
-        guard !connecting, session == nil, let settings = requested() else { link.stop(); return false }
+    func connectCloud(_ link: any SessionConnection, authentication: Wire.Authentication, service: KRService_Service = .desktop) -> Bool {
+        guard !connecting, session == nil, let settings = settings(for: service) else { link.stop(); return false }
         error = ""
         cloudSession = true
-        installSession(link, authentication: authentication, settings: settings)
+        installSession(link, authentication: authentication, settings: settings, service: service)
         return true
     }
 
-    func connectAssistance(deviceID: String, endpoint: URL,
+    func connectAssistance(deviceID: String, endpoint: URL, service: KRService_Service = .desktop,
                            connect: @escaping @MainActor () async throws -> (any SessionConnection, Wire.Authentication)) -> Bool {
-        guard !connecting, session == nil, let settings = requested() else { return false }
+        guard !connecting, session == nil, let settings = settings(for: service) else { return false }
         error = ""
         let request = CloudAssistance(deviceID: deviceID, credentialKey: "viewer-assistance-v1:\(endpoint.absoluteString):\(deviceID)",
-                                      settings: settings, connect: connect)
+                                      settings: settings, service: service, connect: connect)
         viewerTermination = nil
         cloudSession = true
+        primaryService = service
         connecting = true
         if let code = Self.savedCode(for: request.credentialKey) {
             startAssistance(request, code: code, source: .saved)
@@ -321,6 +329,7 @@ final class ClientController {
     private func promptForAssistance(_ request: CloudAssistance, error: String? = nil) {
         assistance = request
         cloudSession = true
+        primaryService = request.service
         connecting = true
         accessCodePrompt = AccessCodePrompt(address: request.deviceID, isDeviceID: true, error: error)
         status = "等待输入访问验证码…"
@@ -338,7 +347,7 @@ final class ClientController {
                 var authentication = invitationAuth
                 authentication.code = code
                 installSession(link, authentication: authentication, settings: request.settings,
-                               assistance: request, codeSource: source)
+                               service: request.service, assistance: request, codeSource: source)
             } catch {
                 guard epoch == id, !Task.isCancelled else { return }
                 finishConnection(error: error)
@@ -351,13 +360,15 @@ final class ClientController {
     }
 
     private func installSession(_ link: any SessionConnection, authentication: Wire.Authentication,
-                                settings: Wire.Settings, direct: DirectConnection? = nil, assistance: CloudAssistance? = nil,
+                                settings: Wire.Settings, service: KRService_Service = .desktop,
+                                direct: DirectConnection? = nil, assistance: CloudAssistance? = nil,
                                 codeSource: CodeSource = .supplied) {
         let id = UUID()
         let credentialKey = direct?.credentialKey ?? assistance?.credentialKey
         viewerTermination = nil
         epoch = id
-        let viewer = ViewerSession(link: link, authentication: authentication, settings: settings)
+        primaryService = service
+        let viewer = ViewerSession(link: link, authentication: authentication, settings: settings, service: service)
         session = viewer
         connecting = true
         status = "正在验证设备…"
@@ -366,10 +377,11 @@ final class ClientController {
                 guard let self, self.epoch == id else { return }
                 if let direct { self.remember(direct.pin, for: direct.target) }
             }
-        }, accepted: { [weak self] actual, textInput in
+        }, accepted: { [weak self] actual, textInput, services in
             DispatchQueue.main.async {
                 guard let self, self.epoch == id else { return }
                 self.active = actual
+                self.fileTransfer = services.contains(.files) ? FileTransferClient(connection: link) : nil
                 self.supportsTextInput = textInput
                 if let direct { self.recordConnection(to: direct.target) }
                 if let credentialKey, let code = self.codeToRemember {
@@ -381,7 +393,7 @@ final class ClientController {
                 self.assistance = nil
                 self.accessCodePrompt = nil
                 self.connecting = false
-                self.status = "正在等待画面…"
+                self.status = service == .desktop ? "正在等待画面…" : "文件传输已连接"
             }
         }, configured: { [weak self] config in
             DispatchQueue.main.async {
@@ -558,6 +570,10 @@ final class ClientController {
         return Wire.Settings(bitrate: bitrate, fps: fps)
     }
 
+    private func settings(for service: KRService_Service) -> Wire.Settings? {
+        service == .desktop ? requested() : .initial
+    }
+
     private func reset(keepingCodePrompt: Bool = false) {
         epoch = UUID()
         fingerprintProbe?.cancel()
@@ -573,6 +589,8 @@ final class ClientController {
         session = nil
         cloudSession = false
         active = nil
+        fileTransfer = nil
+        primaryService = .desktop
         supportsTextInput = false
         configuration = nil
         connecting = false

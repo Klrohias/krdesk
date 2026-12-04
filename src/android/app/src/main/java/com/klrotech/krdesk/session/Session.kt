@@ -1,6 +1,7 @@
 package com.klrotech.krdesk.session
 
 import android.view.Surface
+import com.klrotech.krdesk.files.FileTransferClient
 import com.klrotech.krdesk.media.OpusOutput
 import com.klrotech.krdesk.media.VideoConfig
 import com.klrotech.krdesk.media.VideoPlayback
@@ -18,6 +19,7 @@ import com.klrotech.krdesk.protocol.protobuf.Empty
 import com.klrotech.krdesk.protocol.protobuf.Hello
 import com.klrotech.krdesk.protocol.protobuf.Input
 import com.klrotech.krdesk.protocol.protobuf.Result
+import com.klrotech.krdesk.protocol.protobuf.Service
 import com.klrotech.krdesk.protocol.protobuf.Settings
 import com.klrotech.krdesk.protocol.protobuf.Status
 import com.klrotech.krdesk.protocol.protobuf.VideoConfig as VideoConfigMessage
@@ -44,9 +46,10 @@ internal class Session(
     private val connector: SessionConnector,
     private val code: String,
     private val initial: Quality,
-    surface: Surface,
+    surface: Surface?,
+    private val service: Service,
     private val verified: () -> Unit,
-    private val connected: (Boolean) -> Unit,
+    private val connected: (Boolean, FileTransferClient?) -> Unit,
     private val status: (String) -> Unit,
     private val resolution: (Int, Int) -> Unit,
     private val audioError: () -> Unit,
@@ -56,10 +59,12 @@ internal class Session(
     @Volatile private var connection: SessionConnection? = null
     @Volatile private var authenticated = false
     @Volatile private var textInput = false
-    private val video = VideoPlayback(surface,
-        requestKeyframe = { send(Control(CONTROL_TYPE_KEYFRAME_REQUEST, Empty.getDefaultInstance())) },
-        acknowledgeKeyframe = { send(Control(CONTROL_TYPE_KEYFRAME_ACK, it.reference())) },
-    )
+    private val video = surface?.let {
+        VideoPlayback(it,
+            requestKeyframe = { send(Control(CONTROL_TYPE_KEYFRAME_REQUEST, Empty.getDefaultInstance())) },
+            acknowledgeKeyframe = { send(Control(CONTROL_TYPE_KEYFRAME_ACK, it.reference())) },
+        )
+    }
     @Volatile var muted = false
 
     fun changeQuality(quality: Quality) {
@@ -120,7 +125,13 @@ internal class Session(
             if (stopped.get()) return@coroutineScope
             verified()
             val stream = link.control
-            val hello = Hello.newBuilder().addAllCodecs(supportedCodecs).setSettings(initial.protobuf()).addFeatures("xor8").addFeatures("text-input").build()
+            val hello = Hello.newBuilder().apply {
+                if (service == Service.SERVICE_DESKTOP) {
+                    addAllCodecs(supportedCodecs).setSettings(initial.protobuf()).addFeatures("xor8").addFeatures("text-input")
+                } else {
+                    setPrimaryService(service).addServices(service)
+                }
+            }.build()
             stream.write(Control(CONTROL_TYPE_HELLO, hello))
             val writer = launch(Dispatchers.IO) {
                 for (batch in control) for (message in batch) stream.write(message)
@@ -136,6 +147,7 @@ internal class Session(
             }
             try {
                 var welcomed = false
+                var files: FileTransferClient? = null
                 var selectedCodec = Codec.CODEC_UNSPECIFIED
                 while (isActive && !stopped.get()) {
                     val message = stream.read()
@@ -143,10 +155,19 @@ internal class Session(
                         CONTROL_TYPE_WELCOME -> {
                             check(!welcomed && !authenticated)
                             val welcome = Welcome.parseFrom(message.body)
-                            selectedCodec = welcome.codec
-                            check(selectedCodec in supportedCodecs && welcome.desktop == Desktop.DESKTOP_AVAILABLE) { "远程桌面不可用。" }
-                            video.fec = "xor8" in welcome.featuresList
-                            textInput = "text-input" in welcome.featuresList
+                            val primary = if (welcome.primaryService == Service.SERVICE_UNSPECIFIED) {
+                                Service.SERVICE_DESKTOP
+                            } else welcome.primaryService
+                            check(primary == service) { "远程端不支持此服务。" }
+                            if (service == Service.SERVICE_FILES) {
+                                check(Service.SERVICE_FILES in welcome.servicesList) { "对方未启用文件共享。" }
+                                files = FileTransferClient(link)
+                            } else {
+                                selectedCodec = welcome.codec
+                                check(selectedCodec in supportedCodecs && welcome.desktop == Desktop.DESKTOP_AVAILABLE) { "远程桌面不可用。" }
+                                checkNotNull(video).fec = "xor8" in welcome.featuresList
+                                textInput = "text-input" in welcome.featuresList
+                            }
                             welcomed = true
                             val authentication = (link.cloudAuthentication?.toBuilder() ?: Authentication.newBuilder())
                                 .setCode(code).build()
@@ -155,14 +176,23 @@ internal class Session(
                         CONTROL_TYPE_AUTH_RESULT -> {
                             check(!authenticated)
                             val reply = message.reply()
-                            if (reply.result != Result.RESULT_ACCEPTED) throw AdmissionRejected(reply.result)
-                            check(welcomed && reply.hasSettings())
-                            link.enableMedia()
+                            if (reply.result != Result.RESULT_ACCEPTED) {
+                                if (service == Service.SERVICE_FILES &&
+                                    reply.result in listOf(Result.RESULT_UNSUPPORTED, Result.RESULT_UNAVAILABLE)) {
+                                    error("文件共享不可用，请确认对方已更新 krdesk 并选择共享文件夹。")
+                                }
+                                throw AdmissionRejected(reply.result)
+                            }
+                            check(welcomed)
                             authenticated = true
-                            videoWorker = launch(Dispatchers.IO) { video.play(link) }
-                            audioWorker = launch(Dispatchers.IO) { playAudio(link) }
-                            connected(textInput)
-                            status("已连接，等待画面")
+                            if (video != null) {
+                                check(reply.hasSettings())
+                                link.enableMedia()
+                                videoWorker = launch(Dispatchers.IO) { video.play(link) }
+                                audioWorker = launch(Dispatchers.IO) { playAudio(link) }
+                            }
+                            connected(textInput, files)
+                            status(if (video == null) "文件传输已连接" else "已连接，等待画面")
                         }
                         CONTROL_TYPE_SETTINGS_RESULT -> {
                             check(authenticated)
@@ -173,6 +203,7 @@ internal class Session(
                         CONTROL_TYPE_VIDEO_CONFIG -> {
                             check(authenticated)
                             val current = VideoConfig.read(VideoConfigMessage.parseFrom(message.body))
+                            val video = checkNotNull(video)
                             val previous = video.config
                             check(current.codec == selectedCodec && (previous == null ||
                                 Integer.compareUnsigned(current.generation, previous.generation) > 0))
